@@ -19,7 +19,8 @@
   input[type=search] { width: 100%; box-sizing: border-box; }
   button, select { font-size: 0.9rem; white-space: nowrap; }
   .banner { background: #fff6d6; border: 1px solid #e6d28a; padding: 0.5rem 0.75rem; margin: 0 0 1rem; display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
-  @media (prefers-color-scheme: dark) { .banner { background: #3a3315; border-color: #6b5d24; } }
+  /* `display: flex` would otherwise override the hidden attribute. */
+  .banner[hidden] { display: none; }
 </style>
 </head>
 <body>
