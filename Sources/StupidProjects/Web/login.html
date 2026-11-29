@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stupid projects</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 0 auto; padding: 1rem; line-height: 1.4; }
+  input { font-size: 1rem; padding: 0.4rem; }
+  .error { color: #b00; }
+</style>
+</head>
+<body>
+<h1>stupid projects</h1>
+<form id="login">
+  <p><input id="password" type="password" placeholder="Password" autocomplete="current-password" autofocus required></p>
+  <p><button type="submit">Log in</button></p>
+  <p id="error" class="error" hidden></p>
+</form>
+<script>
+document.getElementById("login").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const error = document.getElementById("error");
+  error.hidden = true;
+  const response = await fetch("/api/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: document.getElementById("password").value }),
+  });
+  if (response.ok) return location.reload();
+  error.textContent = await response.text();
+  error.hidden = false;
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stupid projects</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 0 auto; padding: 1rem; line-height: 1.4; }
+  h2 { font-size: 1.2rem; margin: 2rem 0 0.25rem; }
+  h3 { font-size: 1rem; margin: 1rem 0 0.25rem; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { display: flex; gap: 0.75rem; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid #ddd; }
+  li > div { flex: 1; min-width: 0; }
+  form { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+  .meta { color: #666; font-size: 0.85rem; overflow-wrap: anywhere; }
+  .error { color: #b00; }
+  .actions { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin: 0.25rem 0; }
+  input { font-size: 1rem; padding: 0.4rem; }
+  input[type=search] { width: 100%; box-sizing: border-box; }
+  button, select { font-size: 0.9rem; white-space: nowrap; }
+</style>
+</head>
+<body>
+<h1>stupid projects</h1>
+<input id="filter" type="search" placeholder="Filter projects" autocomplete="off">
+<h3>New project</h3>
+<form id="new-project">
+  <input id="new-project-name" placeholder="Folder name" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+  <select id="new-project-instance" aria-label="Computer"></select>
+  <button id="new-project-submit" type="submit">Create and start session</button>
+</form>
+<div id="instances"></div>
+<h2>Add connection</h2>
+<p class="meta">Connect to stupid projects on another computer by its Tailscale IP or name. The connection is saved in this browser.</p>
+<form id="add-connection">
+  <input id="connection-address" placeholder="100.x.y.z or name[:port]" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+  <input id="connection-password" type="password" placeholder="Its password" autocomplete="off" required>
+  <button id="connection-submit" type="submit">Connect</button>
+</form>
+<p><button id="logout">Log out</button></p>
+<script>
+const defaultPort = 7447;
+const connectionsKey = "stupid-projects:connections";
+const pending = new Set();
+
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter((child) => child != null && child !== false));
+  return node;
+};
+
+const relativeTime = (ms) => {
+  const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return days < 7 ? `${days}d` : `${Math.floor(days / 7)}w`;
+};
+
+const lastPathSegment = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
+
+// Saved connections: { [host:port]: { token, wakeMAC? } }, keyed by address.
+const loadConnections = () => {
+  try {
+    const value = JSON.parse(localStorage.getItem(connectionsKey) ?? "{}");
+    return value && typeof value === "object" ? value : {};
+  } catch {
+    return {};
+  }
+};
+const saveConnection = (address, connection) => {
+  const connections = loadConnections();
+  if (connection) connections[address] = connection;
+  else delete connections[address];
+  localStorage.setItem(connectionsKey, JSON.stringify(connections));
+};
+
+const normalizeAddress = (input) => {
+  const value = input.trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  if (!value) throw new Error("Enter an address");
+  const hasPort = value.startsWith("[") ? /\]:\d+$/.test(value) : /:\d+$/.test(value) && value.split(":").length === 2;
+  if (hasPort) return value;
+  return value.includes(":") && !value.startsWith("[") ? `[${value}]:${defaultPort}` : `${value}:${defaultPort}`;
+};
+
+// The computer serving this page, then saved connections. Each instance streams its own state.
+const instances = [{ id: "local", base: "", address: location.host, status: "connecting" }];
+for (const [address, connection] of Object.entries(loadConnections())) {
+  if (address !== location.host) instances.push(remoteInstance(address, connection));
+}
+function remoteInstance(address, connection) {
+  return { id: address, base: `http://${address}`, address, token: connection.token, status: "connecting" };
+}
+
+const authHeaders = (instance) => (instance.token ? { Authorization: `Bearer ${instance.token}` } : {});
+
+const unauthorized = (instance) => {
+  if (instance.id === "local") return location.reload();
+  instance.status = "login";
+  instance.controller?.abort();
+  render();
+};
+
+const request = async (instance, path, body) => {
+  const response = await fetch(`${instance.base}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders(instance) },
+    body: JSON.stringify(body),
+  });
+  if (response.status === 401) {
+    unauthorized(instance);
+    throw new Error(`Log in to ${label(instance)} again`);
+  }
+  if (!response.ok) throw new Error(await response.text());
+  return response.json();
+};
+
+const post = async ({ instance, path, body, key }) => {
+  pending.add(key);
+  render();
+  try {
+    return await request(instance, path, body);
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    pending.delete(key);
+    render();
+  }
+};
+
+// Reads the server-sent event stream with fetch, which (unlike EventSource) can send an Authorization
+// header and time out. The server pings every 15 seconds, so 40 seconds of silence means it is gone,
+// for example because the computer went to sleep.
+const connect = async (instance) => {
+  const controller = new AbortController();
+  instance.controller = controller;
+  let watchdog;
+  const feed = () => {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => controller.abort(), instance.status === "live" ? 40000 : 8000);
+  };
+  feed();
+  try {
+    const response = await fetch(`${instance.base}/events`, { headers: authHeaders(instance), signal: controller.signal, cache: "no-store" });
+    if (response.status === 401) return unauthorized(instance);
+    if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+    instance.status = "live";
+    instance.connectError = null;
+    feed();
+    render();
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      feed();
+      buffer += value;
+      let end;
+      while ((end = buffer.indexOf("\n\n")) >= 0) {
+        const data = buffer.slice(0, end).split("\n").filter((line) => line.startsWith("data: ")).map((line) => line.slice(6)).join("\n");
+        buffer = buffer.slice(end + 2);
+        if (data) receive(instance, JSON.parse(data));
+      }
+    }
+  } catch (error) {
+    if (instance.removed || instance.status === "login") return;
+    if (!controller.signal.aborted) instance.connectError = error.message;
+  } finally {
+    clearTimeout(watchdog);
+  }
+  if (instance.removed || instance.status === "login") return;
+  instance.status = "offline";
+  render();
+  setTimeout(() => connect(instance), 5000);
+};
+
+const receive = (instance, state) => {
+  instance.state = state;
+  instance.updatedAt = Date.now();
+  // Remember the computer's MAC address so it can be woken while it sleeps.
+  const wakeMAC = state.host?.wakeMACs?.[0];
+  if (instance.id !== "local" && wakeMAC && loadConnections()[instance.address]?.wakeMAC !== wakeMAC) {
+    saveConnection(instance.address, { ...loadConnections()[instance.address], token: instance.token, wakeMAC });
+  }
+  render();
+};
+
+const label = (instance) => {
+  const host = instance.state?.host;
+  const name = host ? `${host.name}${host.platform ? ` (${host.platform})` : ""}` : instance.address;
+  return instance.id === "local" ? `${name} · this computer` : name;
+};
+
+const statusText = (instance) => {
+  switch (instance.status) {
+    case "live": return `Live · ${instance.address}`;
+    case "connecting": return `Connecting to ${instance.address}…`;
+    case "login": return `Log in to ${instance.address}`;
+    default: {
+      const since = instance.updatedAt ? ` · last seen ${relativeTime(instance.updatedAt)} ago` : "";
+      return `Offline · ${instance.address}${since}${instance.connectError ? ` · ${instance.connectError}` : ""}`;
+    }
+  }
+};
+
+const renderSessions = (instance) => {
+  const sessions = [...(instance.state?.sessions ?? [])].sort((a, b) => b.startedAt - a.startedAt);
+  if (sessions.length === 0) return [el("li", { className: "meta", textContent: "No active sessions" })];
+  return sessions.map((session) => {
+    const status = [session.kind, session.status, session.state, relativeTime(session.startedAt)].filter(Boolean).join(" · ");
+    const link = session.remoteURL
+      ? el("a", { href: session.remoteURL, target: "_blank", rel: "noopener", textContent: "Open" })
+      : session.kind === "background" ? el("span", { className: "meta", textContent: "Connecting…" }) : null;
+    const key = `${instance.id}:stop:${session.id}`;
+    const stop = session.kind === "background" && session.id
+      ? el("button", {
+          textContent: pending.has(key) ? "Stopping…" : "Stop",
+          disabled: pending.has(key) || instance.status !== "live",
+          onclick: () => confirm(`Stop ${session.name}?`) && post({ instance, path: "/api/sessions/stop", body: { id: session.id }, key }),
+        })
+      : null;
+    return el("li", {},
+      el("div", {},
+        el("div", { textContent: `${lastPathSegment(session.cwd)} – ${session.name}` }),
+        el("div", { className: "meta", textContent: status })),
+      link, stop);
+  });
+};
+
+const renderProjects = (instance, query) => {
+  const counts = new Map();
+  for (const session of instance.state?.sessions ?? []) counts.set(session.cwd, (counts.get(session.cwd) ?? 0) + 1);
+  const projects = (instance.state?.projects ?? []).filter((project) =>
+    !query || project.name.toLowerCase().includes(query) || project.path.toLowerCase().includes(query));
+  if (projects.length === 0) return [el("li", { className: "meta", textContent: query ? "No matching projects" : "No projects" })];
+  return projects.map((project) => {
+    const key = `${instance.id}:spawn:${project.path}`;
+    const count = counts.get(project.path);
+    const meta = [project.path, project.lastOpenedAt && relativeTime(project.lastOpenedAt), count && `${count} active`]
+      .filter(Boolean).join(" · ");
+    return el("li", {},
+      el("div", {},
+        el("div", { textContent: project.name }),
+        el("div", { className: "meta", textContent: meta })),
+      el("button", {
+        textContent: pending.has(key) ? "Starting…" : "New session",
+        disabled: pending.has(key) || instance.status !== "live",
+        onclick: () => post({ instance, path: "/api/sessions", body: { path: project.path }, key }),
+      }));
+  });
+};
+
+const renderActions = (instance) => {
+  if (instance.id === "local") return null;
+  const wakeMAC = loadConnections()[instance.address]?.wakeMAC;
+  const wakeKey = `${instance.id}:wake`;
+  const wake = instance.status === "offline" && wakeMAC
+    ? el("button", {
+        textContent: pending.has(wakeKey) ? "Waking…" : "Wake",
+        title: `Sends a Wake-on-LAN packet to ${wakeMAC} from this computer's network`,
+        disabled: pending.has(wakeKey),
+        onclick: async () => {
+          if (await post({ instance: instances[0], path: "/api/wake", body: { mac: wakeMAC }, key: wakeKey })) {
+            instance.connectError = `Wake sent at ${new Date().toLocaleTimeString()}. It can take a few minutes to come online`;
+            render();
+          }
+        },
+      })
+    : null;
+  const login = instance.status === "login"
+    ? el("form", {
+        onsubmit: async (event) => {
+          event.preventDefault();
+          const password = event.target.elements.password.value;
+          try {
+            await addConnection({ address: instance.address, password });
+          } catch (error) {
+            alert(error.message);
+          }
+        },
+      },
+      el("input", { name: "password", type: "password", placeholder: "Password", required: true, autocomplete: "off" }),
+      el("button", { type: "submit", textContent: "Log in" }))
+    : null;
+  const remove = el("button", {
+    textContent: "Remove",
+    onclick: () => {
+      if (!confirm(`Remove the connection to ${instance.address}?`)) return;
+      saveConnection(instance.address, null);
+      instance.removed = true;
+      instance.controller?.abort();
+      instances.splice(instances.indexOf(instance), 1);
+      render();
+    },
+  });
+  return el("div", { className: "actions" }, login, wake, remove);
+};
+
+const render = () => {
+  const query = document.getElementById("filter").value.trim().toLowerCase();
+  document.getElementById("instances").replaceChildren(...instances.map((instance) => el("section", {},
+    el("h2", { textContent: label(instance) }),
+    el("div", { className: "meta", textContent: statusText(instance) }),
+    instance.state?.error && el("p", { className: "error", textContent: instance.state.error }),
+    renderActions(instance),
+    instance.state && el("h3", { textContent: "Sessions" }),
+    instance.state && el("ul", {}, ...renderSessions(instance)),
+    instance.state && el("h3", { textContent: "Projects" }),
+    instance.state && el("ul", {}, ...renderProjects(instance, query)))));
+
+  const select = document.getElementById("new-project-instance");
+  const selected = select.value;
+  select.replaceChildren(...instances.filter((instance) => instance.status === "live")
+    .map((instance) => el("option", { value: instance.id, textContent: label(instance) })));
+  if ([...select.options].some((option) => option.value === selected)) select.value = selected;
+};
+
+const addConnection = async ({ address, password }) => {
+  address = normalizeAddress(address);
+  if (address === location.host) throw new Error("That is this computer");
+  const response = await fetch(`http://${address}/api/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password }),
+  }).catch((error) => { throw new Error(`Could not reach ${address}: ${error.message}`); });
+  if (!response.ok) throw new Error(await response.text());
+  const { token } = await response.json();
+  saveConnection(address, { ...loadConnections()[address], token });
+  let instance = instances.find((candidate) => candidate.id === address);
+  if (instance) {
+    instance.controller?.abort();
+    Object.assign(instance, { token, status: "connecting" });
+  } else {
+    instance = remoteInstance(address, { token });
+    instances.push(instance);
+  }
+  render();
+  connect(instance);
+};
+
+document.getElementById("filter").addEventListener("input", render);
+document.getElementById("add-connection").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = document.getElementById("connection-submit");
+  submit.disabled = true;
+  try {
+    await addConnection({
+      address: document.getElementById("connection-address").value,
+      password: document.getElementById("connection-password").value,
+    });
+    event.target.reset();
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    submit.disabled = false;
+  }
+});
+document.getElementById("new-project").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const instance = instances.find((candidate) => candidate.id === document.getElementById("new-project-instance").value);
+  if (!instance) return alert("No computer is online");
+  const input = document.getElementById("new-project-name");
+  const submit = document.getElementById("new-project-submit");
+  submit.disabled = true;
+  submit.textContent = "Creating…";
+  try {
+    await request(instance, "/api/projects", { name: input.value.trim() });
+    input.value = "";
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    submit.disabled = false;
+    submit.textContent = "Create and start session";
+  }
+});
+document.getElementById("logout").addEventListener("click", async () => {
+  await fetch("/api/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  location.reload();
+});
+
+render();
+for (const instance of instances) connect(instance);
+setInterval(render, 30000);
+</script>
+</body>
+</html>
