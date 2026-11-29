@@ -2,6 +2,8 @@
 
 import PackageDescription
 
+// The menu bar app. The web app and project discovery live in the Go server (`server/`), which
+// `scripts/build-app.sh` builds into the app bundle.
 let package = Package(
     name: "StupidProjects",
     platforms: [
@@ -10,11 +12,6 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "StupidProjects",
-            // Shared with the Windows app, which embeds the same files.
-            resources: [
-                .embedInCode("Web/app.html"),
-                .embedInCode("Web/login.html"),
-            ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
             ]
