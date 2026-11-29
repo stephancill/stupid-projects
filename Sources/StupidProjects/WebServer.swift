@@ -79,9 +79,20 @@ final class WebServer: @unchecked Sendable {
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + refreshInterval, repeating: refreshInterval)
+        var ticks = 0
         timer.setEventHandler { [weak self] in
             guard let self, !self.eventStreams.isEmpty else { return }
             self.refresh()
+            // A comment line every 15 seconds lets pages notice a stream that silently died, for
+            // example when this computer sleeps.
+            ticks += 1
+            if ticks % 5 == 0 {
+                for connection in self.eventStreams.values {
+                    connection.send(content: Data(": ping\n\n".utf8), completion: .contentProcessed { error in
+                        if error != nil { connection.cancel() }
+                    })
+                }
+            }
         }
         timer.resume()
         self.timer = timer
@@ -113,76 +124,115 @@ final class WebServer: @unchecked Sendable {
     }
 
     private func handle(_ request: HTTPRequest, on connection: NWConnection) {
-        // Reject other hosts (DNS rebinding) and cross-origin writes, since the API spawns processes.
+        // Reject other hosts (DNS rebinding), since the API spawns processes.
         guard let host = request.headers["host"], isAllowedHost(host) else {
-            return respond(on: connection, status: "403 Forbidden", text: "Forbidden host")
+            return respond(Reply(connection: connection), status: "403 Forbidden", text: "Forbidden host")
         }
-        if request.method != "GET" {
-            if let origin = request.headers["origin"], origin != "http://\(host)" {
-                return respond(on: connection, status: "403 Forbidden", text: "Forbidden origin")
+        // Pages served by another stupid projects instance call this one cross-origin (CORS). Only origins
+        // on hosts that pass the same check as `Host` are allowed, and cross-origin requests must
+        // authenticate with a bearer token: the session cookie only counts for same-origin requests.
+        let origin = request.headers["origin"]
+        let isCrossOrigin = origin != nil && origin != "http://\(host)"
+        if let origin, isCrossOrigin, !isAllowedOrigin(origin) {
+            return respond(Reply(connection: connection), status: "403 Forbidden", text: "Forbidden origin")
+        }
+        let reply = Reply(
+            connection: connection,
+            headers: isCrossOrigin ? ["Access-Control-Allow-Origin: \(origin ?? "")", "Vary: Origin"] : []
+        )
+        if request.method == "OPTIONS" {
+            guard isCrossOrigin else { return respond(reply, status: "404 Not Found", text: "Not found") }
+            var headers = [
+                "Access-Control-Allow-Methods: GET, POST",
+                "Access-Control-Allow-Headers: Authorization, Content-Type",
+                "Access-Control-Max-Age: 600",
+            ]
+            // Chromium's Private Network Access preflight.
+            if request.headers["access-control-request-private-network"] == "true" {
+                headers.append("Access-Control-Allow-Private-Network: true")
             }
+            return respond(reply, status: "204 No Content", contentType: "text/plain", body: Data(), headers: headers)
+        }
+        // A JSON body forces a CORS preflight for cross-origin writes.
+        if request.method != "GET" {
             guard request.headers["content-type"]?.hasPrefix("application/json") == true else {
-                return respond(on: connection, status: "415 Unsupported Media Type", text: "Expected application/json")
+                return respond(reply, status: "415 Unsupported Media Type", text: "Expected application/json")
             }
         }
 
         switch (request.method, request.path) {
         case ("POST", "/api/login"):
-            return login(request, on: connection)
+            return login(request, reply: reply)
         case ("POST", "/api/logout"):
-            return respond(on: connection, status: "200 OK", json: [:], headers: [sessionCookie(value: "", maxAge: 0)])
+            return respond(reply, status: "200 OK", json: [:], headers: [sessionCookie(value: "", maxAge: 0)])
         default:
             break
         }
-        guard isAuthenticated(request) else {
+        guard isAuthenticated(request, isCrossOrigin: isCrossOrigin) else {
             if request.method == "GET", request.path == "/" {
-                return respond(on: connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(loginHTML.utf8))
+                return respond(reply, status: "200 OK", contentType: "text/html; charset=utf-8", body: loginHTML)
             }
-            return respond(on: connection, status: "401 Unauthorized", text: "Log in first")
+            return respond(reply, status: "401 Unauthorized", text: "Log in first")
         }
 
         switch (request.method, request.path) {
         case ("GET", "/"):
-            respond(on: connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(webAppHTML.utf8))
+            respond(reply, status: "200 OK", contentType: "text/html; charset=utf-8", body: webAppHTML)
         case ("GET", "/api/state"):
             DispatchQueue.global().async {
                 let state = self.loadState()
-                self.respond(on: connection, status: "200 OK", contentType: "application/json", body: state)
+                self.respond(reply, status: "200 OK", contentType: "application/json", body: state)
             }
         case ("GET", "/events"):
-            openEventStream(on: connection)
+            openEventStream(reply: reply)
         case ("POST", "/api/sessions"):
             guard let body = jsonObject(request.body), let path = body["path"] as? String else {
-                return respond(on: connection, status: "400 Bad Request", text: "Expected {\"path\": string}")
+                return respond(reply, status: "400 Bad Request", text: "Expected {\"path\": string}")
             }
             DispatchQueue.global().async {
-                self.spawnSession(path: path, on: connection)
+                self.spawnSession(path: path, reply: reply)
             }
         case ("POST", "/api/projects"):
             guard let body = jsonObject(request.body), let name = body["name"] as? String else {
-                return respond(on: connection, status: "400 Bad Request", text: "Expected {\"name\": string}")
+                return respond(reply, status: "400 Bad Request", text: "Expected {\"name\": string}")
             }
             guard isValidProjectName(name) else {
-                return respond(on: connection, status: "400 Bad Request", text: projectNameRule)
+                return respond(reply, status: "400 Bad Request", text: projectNameRule)
             }
             DispatchQueue.global().async {
-                self.createProject(name: name, on: connection)
+                self.createProject(name: name, reply: reply)
+            }
+        case ("POST", "/api/wake"):
+            guard let body = jsonObject(request.body), let mac = (body["mac"] as? String).flatMap(parseMACAddress) else {
+                return respond(reply, status: "400 Bad Request", text: "Expected {\"mac\": \"aa:bb:cc:dd:ee:ff\"}")
+            }
+            do {
+                let targets = try sendWakeOnLAN(mac: mac)
+                logEvent("web wake mac=\(body["mac"] ?? "") targets=\(targets)")
+                respond(reply, status: "200 OK", json: ["sentTo": targets])
+            } catch {
+                respond(reply, status: "500 Internal Server Error", text: "Wake-on-LAN failed: \(error.localizedDescription)")
             }
         case ("POST", "/api/sessions/stop"):
             guard let body = jsonObject(request.body), let id = body["id"] as? String,
                   !id.isEmpty, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
             else {
-                return respond(on: connection, status: "400 Bad Request", text: "Expected {\"id\": string}")
+                return respond(reply, status: "400 Bad Request", text: "Expected {\"id\": string}")
             }
             DispatchQueue.global().async {
-                self.stopSession(id: id, on: connection)
+                self.stopSession(id: id, reply: reply)
             }
         default:
-            respond(on: connection, status: "404 Not Found", text: "Not found")
+            respond(reply, status: "404 Not Found", text: "Not found")
         }
     }
 
-    private func isAuthenticated(_ request: HTTPRequest) -> Bool {
+    private func isAuthenticated(_ request: HTTPRequest, isCrossOrigin: Bool) -> Bool {
+        if let authorization = request.headers["authorization"] {
+            guard authorization.hasPrefix("Bearer ") else { return false }
+            return constantTimeEquals(String(authorization.dropFirst("Bearer ".count)), sessionToken)
+        }
+        guard !isCrossOrigin else { return false }
         let cookies = (request.headers["cookie"] ?? "").split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
         return cookies.contains { cookie in
             guard cookie.hasPrefix("\(sessionCookieName)=") else { return false }
@@ -191,19 +241,20 @@ final class WebServer: @unchecked Sendable {
     }
 
     /// Failed attempts are answered after a second to slow down guessing.
-    private func login(_ request: HTTPRequest, on connection: NWConnection) {
+    private func login(_ request: HTTPRequest, reply: Reply) {
         guard let body = jsonObject(request.body), let attempt = body["password"] as? String else {
-            return respond(on: connection, status: "400 Bad Request", text: "Expected {\"password\": string}")
+            return respond(reply, status: "400 Bad Request", text: "Expected {\"password\": string}")
         }
         guard constantTimeEquals(attempt, password) else {
-            logEvent("web login failed endpoint=\(connection.endpoint)")
+            logEvent("web login failed endpoint=\(reply.connection.endpoint)")
             queue.asyncAfter(deadline: .now() + 1) {
-                self.respond(on: connection, status: "401 Unauthorized", text: "Wrong password")
+                self.respond(reply, status: "401 Unauthorized", text: "Wrong password")
             }
             return
         }
-        logEvent("web login succeeded endpoint=\(connection.endpoint)")
-        respond(on: connection, status: "200 OK", json: [:], headers: [sessionCookie(value: sessionToken, maxAge: sessionCookieMaxAge)])
+        logEvent("web login succeeded endpoint=\(reply.connection.endpoint)")
+        // The token is also returned for pages on other instances, which send it as a bearer token.
+        respond(reply, status: "200 OK", json: ["token": sessionToken], headers: [sessionCookie(value: sessionToken, maxAge: sessionCookieMaxAge)])
     }
 
     /// No `Secure` flag: the app is served over plain HTTP, which Tailscale's WireGuard tunnel encrypts.
@@ -215,53 +266,55 @@ final class WebServer: @unchecked Sendable {
     /// Claude Code's own background service, so it outlives stupid projects.
     /// Spawns in a known project, or in a folder directly inside `newProjectsRoot`: a project created from the
     /// web app is not listed until its first transcript is written.
-    private func spawnSession(path: String, on connection: NWConnection, failurePrefix: String = "") {
+    private func spawnSession(path: String, reply: Reply, failurePrefix: String = "") {
         let name: String
         if let project = loadAllRecentProjects(limit: nil).first(where: { $0.path == path }) {
             name = project.displayName.isEmpty ? project.path : project.displayName
         } else if isNewProjectFolder(path) {
             name = URL(fileURLWithPath: path).lastPathComponent
         } else {
-            return respond(on: connection, status: "404 Not Found", text: "Unknown project \(path)")
+            return respond(reply, status: "404 Not Found", text: "Unknown project \(path)")
         }
         let result = runClaude(["--bg", "--remote-control", name, "--name", name], directory: path)
         logEvent("web spawn path=\(path) status=\(result.status) output=\(result.output) error=\(result.errorOutput)")
         guard result.status == EXIT_SUCCESS,
               let match = result.output.firstMatch(of: /backgrounded · ([0-9a-f]+)/)
         else {
-            return respond(on: connection, status: "500 Internal Server Error", text: failurePrefix + commandFailure("claude --bg", result))
+            return respond(reply, status: "500 Internal Server Error", text: failurePrefix + commandFailure("claude --bg", result))
         }
-        respond(on: connection, status: "200 OK", json: ["id": String(match.1), "path": path])
+        respond(reply, status: "200 OK", json: ["id": String(match.1), "path": path])
         queue.async { self.refresh() }
     }
 
     /// Creates `<newProjectsRoot>/<name>` and spawns a session in it. An existing folder is an error, not
     /// reused. If the spawn fails the folder is kept, and the error says so.
-    private func createProject(name: String, on connection: NWConnection) {
+    private func createProject(name: String, reply: Reply) {
         let directory = newProjectsRoot.appendingPathComponent(name, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         } catch CocoaError.fileWriteFileExists {
-            return respond(on: connection, status: "409 Conflict", text: "\(directory.path) already exists")
+            return respond(reply, status: "409 Conflict", text: "\(directory.path) already exists")
         } catch {
-            return respond(on: connection, status: "500 Internal Server Error", text: "Failed to create \(directory.path): \(error.localizedDescription)")
+            return respond(reply, status: "500 Internal Server Error", text: "Failed to create \(directory.path): \(error.localizedDescription)")
         }
         logEvent("web created project path=\(directory.path)")
-        spawnSession(path: directory.path, on: connection, failurePrefix: "Created \(directory.path), but ")
+        spawnSession(path: directory.path, reply: reply, failurePrefix: "Created \(directory.path), but ")
     }
 
-    private func stopSession(id: String, on connection: NWConnection) {
+    private func stopSession(id: String, reply: Reply) {
         let result = runClaude(["stop", id])
         logEvent("web stop id=\(id) status=\(result.status) output=\(result.output) error=\(result.errorOutput)")
         guard result.status == EXIT_SUCCESS else {
-            return respond(on: connection, status: "500 Internal Server Error", text: commandFailure("claude stop", result))
+            return respond(reply, status: "500 Internal Server Error", text: commandFailure("claude stop", result))
         }
-        respond(on: connection, status: "200 OK", json: ["id": id])
+        respond(reply, status: "200 OK", json: ["id": id])
         queue.async { self.refresh() }
     }
 
-    private func openEventStream(on connection: NWConnection) {
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n"
+    private func openEventStream(reply: Reply) {
+        let connection = reply.connection
+        let extraHeaders = reply.headers.map { "\($0)\r\n" }.joined()
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\(extraHeaders)\r\n"
         connection.send(content: Data(head.utf8), completion: .contentProcessed { _ in })
         let key = ObjectIdentifier(connection)
         eventStreams[key] = connection
@@ -333,7 +386,7 @@ final class WebServer: @unchecked Sendable {
             }
             return row
         }
-        var state: [String: Any] = ["projects": projects]
+        var state: [String: Any] = ["projects": projects, "host": ["name": hostDisplayName, "platform": "macOS"]]
         switch loadClaudeSessions() {
         case let .success(sessions):
             state["sessions"] = sessions
@@ -377,23 +430,34 @@ final class WebServer: @unchecked Sendable {
         return url
     }
 
-    private func respond(on connection: NWConnection, status: String, text: String) {
-        respond(on: connection, status: status, contentType: "text/plain; charset=utf-8", body: Data(text.utf8))
+    private func respond(_ reply: Reply, status: String, text: String) {
+        respond(reply, status: status, contentType: "text/plain; charset=utf-8", body: Data(text.utf8))
     }
 
-    private func respond(on connection: NWConnection, status: String, json: [String: Any], headers: [String] = []) {
+    private func respond(_ reply: Reply, status: String, json: [String: Any], headers: [String] = []) {
         let body = (try? JSONSerialization.data(withJSONObject: json)) ?? Data("{}".utf8)
-        respond(on: connection, status: status, contentType: "application/json", body: body, headers: headers)
+        respond(reply, status: status, contentType: "application/json", body: body, headers: headers)
     }
 
-    private func respond(on connection: NWConnection, status: String, contentType: String, body: Data, headers: [String] = []) {
-        let extraHeaders = headers.map { "\($0)\r\n" }.joined()
+    private func respond(_ reply: Reply, status: String, contentType: String, body: Data, headers: [String] = []) {
+        let connection = reply.connection
+        let extraHeaders = (reply.headers + headers).map { "\($0)\r\n" }.joined()
         let head = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\(extraHeaders)\r\n"
         connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in
             connection.cancel()
         })
     }
 }
+
+/// A connection to answer on, plus headers every response on it carries (CORS).
+private struct Reply {
+    let connection: NWConnection
+    var headers: [String] = []
+}
+
+private let webAppHTML = Data(PackageResources.app_html)
+private let loginHTML = Data(PackageResources.login_html)
+private let hostDisplayName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
 
 private struct CommandError: LocalizedError {
     let message: String
@@ -452,15 +516,94 @@ private func isAllowedPeer(_ host: NWEndpoint.Host) -> Bool {
 /// controls. IP literals, `localhost`, Tailscale MagicDNS names (`*.ts.net`) and single-label MagicDNS
 /// short names cannot be such a name.
 private func isAllowedHost(_ hostHeader: String) -> Bool {
-    let host: Substring
     if hostHeader.hasPrefix("[") {
         guard let end = hostHeader.firstIndex(of: "]") else { return false }
-        host = hostHeader[hostHeader.index(after: hostHeader.startIndex)..<end]
-        return IPv6Address(String(host)) != nil
+        return IPv6Address(String(hostHeader[hostHeader.index(after: hostHeader.startIndex)..<end])) != nil
     }
-    host = hostHeader.split(separator: ":", maxSplits: 1).first ?? ""
+    return isAllowedHostName(String(hostHeader.split(separator: ":", maxSplits: 1).first ?? ""))
+}
+
+private func isAllowedHostName(_ host: String) -> Bool {
     let name = host.lowercased()
-    return IPv4Address(name) != nil || name == "localhost" || name.hasSuffix(".ts.net") || (!name.isEmpty && !name.contains("."))
+    return IPv4Address(name) != nil || IPv6Address(name) != nil || name == "localhost" || name.hasSuffix(".ts.net")
+        || (!name.isEmpty && !name.contains("."))
+}
+
+/// An `Origin` of a page served by another instance: http(s) on a host that `isAllowedHost` accepts, so a
+/// page on an arbitrary website is refused even before it would need a token.
+private func isAllowedOrigin(_ origin: String) -> Bool {
+    guard let components = URLComponents(string: origin), let scheme = components.scheme, ["http", "https"].contains(scheme),
+          let host = components.host, components.path.isEmpty
+    else {
+        return false
+    }
+    let name = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+    return isAllowedHostName(name)
+}
+
+private func parseMACAddress(_ value: String) -> [UInt8]? {
+    let hex = value.filter(\.isHexDigit)
+    guard hex.count == 12, value.allSatisfy({ $0.isHexDigit || $0 == ":" || $0 == "-" }) else { return nil }
+    return stride(from: 0, to: 12, by: 2).map { offset in
+        let start = hex.index(hex.startIndex, offsetBy: offset)
+        return UInt8(hex[start..<hex.index(start, offsetBy: 2)], radix: 16)!
+    }
+}
+
+/// Sends a Wake-on-LAN magic packet (6 x 0xFF, then the MAC 16 times) to UDP ports 7 and 9 on the limited
+/// broadcast address and on the broadcast address of every up IPv4 interface. Returns the targets the
+/// packet was sent to and throws if it could not be sent anywhere.
+private func sendWakeOnLAN(mac: [UInt8]) throws -> [String] {
+    let packet = [UInt8](repeating: 0xFF, count: 6) + Array([[UInt8]](repeating: mac, count: 16).joined())
+    var addresses = ["255.255.255.255"]
+    var interfaces: UnsafeMutablePointer<ifaddrs>?
+    if getifaddrs(&interfaces) == 0, let first = interfaces {
+        defer { freeifaddrs(interfaces) }
+        for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let interface = pointer.pointee
+            let flags = Int32(interface.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_BROADCAST != 0, flags & IFF_LOOPBACK == 0,
+                  interface.ifa_addr?.pointee.sa_family == sa_family_t(AF_INET),
+                  let broadcast = interface.ifa_dstaddr
+            else { continue }
+            var address = broadcast.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &address, &buffer, socklen_t(buffer.count)) != nil {
+                let text = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                if !addresses.contains(text) { addresses.append(text) }
+            }
+        }
+    }
+
+    let socketFD = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard socketFD >= 0 else { throw CommandError(message: String(cString: strerror(errno))) }
+    defer { close(socketFD) }
+    var enabled: Int32 = 1
+    setsockopt(socketFD, SOL_SOCKET, SO_BROADCAST, &enabled, socklen_t(MemoryLayout<Int32>.size))
+
+    var sent: [String] = []
+    var lastError = ""
+    for address in addresses {
+        for port: UInt16 in [7, 9] {
+            var target = sockaddr_in()
+            target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            target.sin_family = sa_family_t(AF_INET)
+            target.sin_port = port.bigEndian
+            inet_pton(AF_INET, address, &target.sin_addr)
+            let result = withUnsafePointer(to: &target) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(socketFD, packet, packet.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if result == packet.count {
+                sent.append("\(address):\(port)")
+            } else {
+                lastError = "\(address):\(port) \(String(cString: strerror(errno)))"
+            }
+        }
+    }
+    guard !sent.isEmpty else { throw CommandError(message: lastError) }
+    return sent
 }
 
 /// Reads the web app password, creating a random one on first launch. The file is only readable by the

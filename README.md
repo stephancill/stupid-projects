@@ -40,6 +40,20 @@ scripts/uninstall-login-item.sh  # removes it
 
 While stupid projects runs, it serves a web app at `http://127.0.0.1:7447`, which is also reachable from your tailnet at `http://<machine>:7447`. Connections from other networks are refused. The page is password protected: stupid projects generates a password on first launch at `~/Library/Application Support/StupidProjects/web-password`, and the menu's `Copy Web App Password` copies it. Tailscale's Shields Up must be off on the Mac for tailnet access. Each `New session` starts a background Claude Code session with Remote Control in that project. `New project` creates `~/environments/personal/pus/<name>` and starts a session there. Claude Code only starts sessions in trusted folders, so run `claude` once in `~/environments/personal/pus` and accept the trust prompt. Open it from the page, from claude.ai/code or from the Claude app.
 
+## Windows
+
+`windows/StupidProjects` is a Windows tray app with the same web app and API (.NET 8, no NuGet dependencies). Its menu opens projects in Windows Terminal. To build and install it on a Windows PC you can SSH into as an administrator (it needs the .NET 8 SDK: `winget install Microsoft.DotNet.SDK.8`):
+
+```sh
+scripts/deploy-windows.sh user@windows-pc
+```
+
+This publishes the app to `%LOCALAPPDATA%\StupidProjects\app`, opens TCP 7447 to Tailscale addresses in Windows Firewall, and registers a scheduled task that starts it at logon and restarts it if it exits. The password is in `%APPDATA%\StupidProjects\web-password` (or use `Copy Web App Password` in the tray menu). New projects go into `%USERPROFILE%\environments\personal`. Run `claude` there once and accept the trust prompt. While it is in use, or Claude sessions are running, the app keeps Windows from sleeping.
+
+## Connections and Wake-on-LAN
+
+The web app can show other stupid projects instances next to its own. Under `Add connection`, enter the other computer's Tailscale IP or name and its password. The connection is saved in your browser, and its sessions and projects are listed whenever it is online. When a connected Windows PC is asleep, `Wake` asks the computer serving the page to send a Wake-on-LAN packet on its local network. That computer must be on the same LAN, and the PC's network adapter must allow Wake-on-LAN.
+
 ## Tinycast / Raycast extension
 
 `extensions/stupid-projects` is a Raycast-format extension for [Tinycast](https://github.com/abue-ammar/tinycast) (or Raycast) with two commands:

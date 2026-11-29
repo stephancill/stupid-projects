@@ -20,6 +20,8 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>stupid projects sends Wake-on-LAN packets to wake computers on your network.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>stupid projects opens project terminals in Scotty.</string>
 </dict>
