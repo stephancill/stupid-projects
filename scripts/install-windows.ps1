@@ -1,26 +1,37 @@
-# Builds stupid projects for Windows and installs it to run at logon and stay running.
-# Run from the repository root (or the copy deploy-windows.sh makes) in an elevated PowerShell:
-#   powershell -ExecutionPolicy Bypass -File windows\install.ps1
+# Builds the stupid projects server (with its tray icon) for Windows and installs it to run at logon and stay
+# running. Run from the repository root (or the copy deploy-windows.sh makes) in an elevated PowerShell:
+#   powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-$project = Join-Path $PSScriptRoot 'StupidProjects\StupidProjects.csproj'
+$serverDir = Join-Path $root 'server'
 $installDir = Join-Path $env:LOCALAPPDATA 'StupidProjects\app'
 $exe = Join-Path $installDir 'StupidProjects.exe'
 $taskName = 'stupid projects'
 $port = 7447
 
-$dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
-$dotnetPath = if ($dotnet) { $dotnet.Source } else { 'C:\Program Files\dotnet\dotnet.exe' }
-if (-not (Test-Path $dotnetPath)) { throw '.NET 8 SDK not found. Install it with: winget install Microsoft.DotNet.SDK.8' }
+$go = Get-Command go -ErrorAction SilentlyContinue
+$goPath = if ($go) { $go.Source } else { 'C:\Program Files\Go\bin\go.exe' }
+if (-not (Test-Path $goPath)) { throw 'Go not found. Install it with: winget install GoLang.Go' }
 
-# Stop the running app so its files can be replaced.
+# Build first, so a failed build leaves the running app alone.
+$built = Join-Path $env:TEMP 'StupidProjects-build.exe'
+Push-Location $serverDir
+try {
+    # windowsgui: no console window. The server and tray are one process.
+    & $goPath build -ldflags '-H=windowsgui -s -w' -o $built .
+    if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
+} finally {
+    Pop-Location
+}
+
+# Stop the running app so its file can be replaced. Earlier versions were a .NET app with many files.
 Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 Get-Process StupidProjects -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
-
-& $dotnetPath publish $project -c Release -o $installDir --nologo
-if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+Move-Item $built $exe
 
 # Only Tailscale peers may reach the web app. A rule for the program also stops Windows from asking
 # (and, if dismissed, adding a block rule) the first time it listens.

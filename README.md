@@ -2,7 +2,7 @@
 
 A macOS menu bar app that lists your recent [OpenCode](https://opencode.ai) and [Claude Code](https://claude.com/claude-code) projects and opens them as workspaces in [Scotty](https://scottyterm.com).
 
-Native Swift/AppKit, no dependencies.
+The menu bar app is Swift/AppKit. The web app and project discovery are a Go server (`server/`) that the app bundles and runs; the same server, with a tray icon, is the Windows version. No dependencies beyond the Swift and Go standard libraries.
 
 ## Features
 
@@ -18,6 +18,7 @@ Native Swift/AppKit, no dependencies.
 
 - macOS 14 or later
 - Swift 6 toolchain (Xcode or Command Line Tools)
+- Go 1.24 or later (`brew install go`)
 - Scotty 0.7.2 or later installed at `/Applications/Scotty.app` (uses its bundled `scotty` CLI)
 
 ## Build and run
@@ -27,7 +28,7 @@ scripts/build-app.sh
 open .build/StupidProjects.app
 ```
 
-The build script produces an ad-hoc signed `.build/StupidProjects.app` that runs as a menu bar accessory (no Dock icon).
+The build script produces an ad-hoc signed `.build/StupidProjects.app` that runs as a menu bar accessory (no Dock icon), with the Go server at `Contents/MacOS/stupid-projects-server`.
 
 ## Launch at login
 
@@ -54,13 +55,19 @@ On the HTTPS page, `Register a passkey` adds a passkey for that computer. Once o
 
 ## Windows
 
-`windows/StupidProjects` is a Windows tray app with the same web app and API (.NET 8, no NuGet dependencies). Its menu opens projects in Windows Terminal. To build and install it on a Windows PC you can SSH into as an administrator (it needs the .NET 8 SDK: `winget install Microsoft.DotNet.SDK.8`):
+On Windows the Go server runs on its own, with a tray icon whose menu opens projects in Windows Terminal. It needs Go on the PC (`winget install GoLang.Go`). On the PC itself, in an elevated PowerShell from the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
+```
+
+Or from a computer that can SSH into the PC as an administrator:
 
 ```sh
 scripts/deploy-windows.sh user@windows-pc
 ```
 
-This publishes the app to `%LOCALAPPDATA%\StupidProjects\app`, opens TCP 7447 to Tailscale addresses in Windows Firewall, runs `tailscale serve` for HTTPS, and registers a scheduled task that starts it at logon and restarts it if it exits. The password is in `%APPDATA%\StupidProjects\web-password` (or use `Copy Web App Password` in the tray menu). New projects go into `%USERPROFILE%\environments\personal`. Run `claude` there once and accept the trust prompt. While it is in use, or Claude sessions are running, the app keeps Windows from sleeping.
+This builds `%LOCALAPPDATA%\StupidProjects\app\StupidProjects.exe`, `%LOCALAPPDATA%\StupidProjects\app`, opens TCP 7447 to Tailscale addresses in Windows Firewall, runs `tailscale serve` for HTTPS, and registers a scheduled task that starts it at logon and restarts it if it exits. The password is in `%APPDATA%\StupidProjects\web-password` (or use `Copy Web App Password` in the tray menu until a passkey is registered). New projects go into `%USERPROFILE%\environments\personal`. Run `claude` there once and accept the trust prompt. While it is in use, or Claude sessions are running, the app keeps Windows from sleeping.
 
 ## Connections and Wake-on-LAN
 

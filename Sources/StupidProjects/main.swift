@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var projects: [Project] = []
     private var moreProjects: [Project] = []
     private var activeProjectPaths = Set<String>()
-    private let webServer = WebServer()
+    private let server = ServerProcess()
     private var shouldRunClaudeOnOpen: Bool {
         UserDefaults.standard.bool(forKey: runClaudeDefaultsKey)
     }
@@ -42,10 +42,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.delegate = self
         statusItem.menu = menu
+        server.start()
         refreshProjects()
-        webServer.start { message in
-            Task { @MainActor in showError(message) }
-        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        server.stop()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -107,7 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// main thread because it runs the Tailscale CLI.
     @objc private func openWebApp() {
         DispatchQueue.global().async {
-            let url = TailscaleServe.shared.httpsURL.flatMap(URL.init(string:)) ?? webServerURL
+            let url = webAppHTTPSURL() ?? webServerURL
             Task { @MainActor in NSWorkspace.shared.open(url) }
         }
     }
@@ -153,144 +155,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let activeCount = projects.filter(isScottyActive).count
         statusItem.button?.title = "● \(activeCount)"
     }
-}
-
-/// A nil `limit` returns every known project, used by the launcher CLI so search covers all of them.
-func loadAllRecentProjects(limit: Int?) -> [Project] {
-    mergeProjects(
-        loadRecentProjects(limit: limit) + loadRecentClaudeProjects(),
-        limit: limit
-    )
-}
-
-private func loadRecentProjects(limit: Int?) -> [Project] {
-    let home = FileManager.default.homeDirectoryForCurrentUser.path
-    let databasePath = "\(home)/.local/share/opencode/opencode.db"
-    let query = """
-    SELECT
-      s.directory,
-      p.name,
-      s.time_updated
-    FROM (
-      SELECT
-        directory,
-        time_updated,
-        ROW_NUMBER() OVER (PARTITION BY directory ORDER BY time_updated DESC) AS row_number
-      FROM session_v2
-      WHERE directory IS NOT NULL AND directory != ''
-    ) s
-    LEFT JOIN project p ON p.id = (
-      SELECT project_id FROM session_v2 WHERE directory = s.directory ORDER BY time_updated DESC LIMIT 1
-    )
-    WHERE s.row_number = 1
-    ORDER BY s.time_updated DESC
-    LIMIT \(limit ?? -1);
-    """
-
-    let output = runProcess(
-        executableURL: URL(fileURLWithPath: "/usr/bin/sqlite3"),
-        arguments: [databasePath, query]
-    )
-
-    return output
-        .split(separator: "\n")
-        .compactMap { line -> Project? in
-            let parts = line.split(separator: "|", omittingEmptySubsequences: false)
-            guard parts.count == 3 else { return nil }
-            let path = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard path.hasPrefix("/") else { return nil }
-            let nameVector = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-            let name = nameVector.isEmpty ? nil : nameVector
-            let lastOpenedAt = Double(parts[2].trimmingCharacters(in: .whitespacesAndNewlines))
-                .map { Date(timeIntervalSince1970: $0 / 1000) }
-            return Project(path: path, name: name, lastOpenedAt: lastOpenedAt)
-        }
-}
-
-private func mergeProjects(_ projects: [Project], limit: Int?) -> [Project] {
-    var byPath: [String: Project] = [:]
-    for project in projects {
-        guard let existing = byPath[project.path] else {
-            byPath[project.path] = project
-            continue
-        }
-        let existingDate = existing.lastOpenedAt ?? .distantPast
-        let projectDate = project.lastOpenedAt ?? .distantPast
-        byPath[project.path] = Project(
-            path: project.path,
-            name: existing.name ?? project.name,
-            lastOpenedAt: max(existingDate, projectDate)
-        )
-    }
-    return Array(
-        byPath.values
-            .sorted { ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast) }
-            .prefix(limit ?? Int.max)
-    )
-}
-
-/// Claude Code stores transcripts in `~/.claude/projects/<encoded-cwd>/<session>.jsonl`, where the
-/// encoded name replaces every non-alphanumeric character of the cwd with `-`. The encoding is
-/// lossy, so the real path is recovered from a `"cwd"` field whose encoding matches the folder name.
-private func loadRecentClaudeProjects() -> [Project] {
-    let fileManager = FileManager.default
-    let projectsURL = fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects", isDirectory: true)
-    guard let directories = try? fileManager.contentsOfDirectory(
-        at: projectsURL,
-        includingPropertiesForKeys: [.isDirectoryKey],
-        options: [.skipsHiddenFiles]
-    ) else {
-        return []
-    }
-
-    return directories.compactMap { directoryURL -> Project? in
-        guard (try? directoryURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
-              let files = try? fileManager.contentsOfDirectory(
-                  at: directoryURL,
-                  includingPropertiesForKeys: [.contentModificationDateKey],
-                  options: [.skipsHiddenFiles]
-              )
-        else {
-            return nil
-        }
-
-        let transcripts = files
-            .filter { $0.pathExtension == "jsonl" }
-            .map { url in
-                (url: url, modifiedAt: (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast)
-            }
-            .sorted { $0.modifiedAt > $1.modifiedAt }
-        guard let latest = transcripts.first else { return nil }
-
-        let encodedName = directoryURL.lastPathComponent
-        guard let path = transcripts.lazy.compactMap({ claudeWorkingDirectory(in: $0.url, matching: encodedName) }).first else {
-            logEvent("claude project skipped: no matching cwd for \(encodedName)")
-            return nil
-        }
-        return Project(path: path, name: nil, lastOpenedAt: latest.modifiedAt)
-    }
-}
-
-private func claudeWorkingDirectory(in transcriptURL: URL, matching encodedName: String) -> String? {
-    guard let handle = try? FileHandle(forReadingFrom: transcriptURL) else { return nil }
-    defer { try? handle.close() }
-    guard let data = try? handle.read(upToCount: 256 * 1024) else { return nil }
-
-    for line in data.split(separator: UInt8(ascii: "\n")) {
-        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              let cwd = object["cwd"] as? String,
-              cwd.hasPrefix("/"),
-              encodeClaudeProjectName(cwd) == encodedName
-        else {
-            continue
-        }
-        return cwd
-    }
-    return nil
-}
-
-private func encodeClaudeProjectName(_ path: String) -> String {
-    String(path.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
 }
 
 /// Working directories of live Scotty terminals, from `scotty ls`, which never starts Scotty. A failure
@@ -473,7 +337,7 @@ private func relativeTimeString(from date: Date) -> String {
 }
 
 @MainActor
-private func showError(_ message: String) {
+func showError(_ message: String) {
     let alert = NSAlert()
     alert.messageText = "stupid projects error"
     alert.informativeText = message
@@ -496,11 +360,6 @@ func logEvent(_ message: String) {
     } else {
         try? data.write(to: logURL)
     }
-}
-
-@discardableResult
-private func runProcess(executableURL: URL, arguments: [String]) -> String {
-    runProcessWithStatus(executableURL: executableURL, arguments: arguments).output
 }
 
 func runProcessWithStatus(executableURL: URL, arguments: [String], currentDirectory: String? = nil) -> (output: String, errorOutput: String, status: Int32) {
