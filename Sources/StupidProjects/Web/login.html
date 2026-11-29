@@ -6,31 +6,93 @@
 <title>stupid projects</title>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 0 auto; padding: 1rem; line-height: 1.4; }
-  input { font-size: 1rem; padding: 0.4rem; }
+  input, button { font-size: 1rem; padding: 0.4rem; }
   .error { color: #b00; }
 </style>
 </head>
 <body>
 <h1>stupid projects</h1>
-<form id="login">
-  <p><input id="password" type="password" placeholder="Password" autocomplete="current-password" autofocus required></p>
+<form id="login" hidden>
+  <p><input id="password" type="password" placeholder="Password" autocomplete="current-password" required></p>
   <p><button type="submit">Log in</button></p>
-  <p id="error" class="error" hidden></p>
 </form>
+<p id="passkey" hidden><button id="passkey-button">Sign in with passkey</button></p>
+<p id="https" hidden></p>
+<p id="error" class="error" hidden></p>
 <script>
+const encode = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const decode = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+
+const showError = (message) => {
+  const error = document.getElementById("error");
+  error.textContent = message;
+  error.hidden = !message;
+};
+
+const postJSON = async (path, body) => {
+  const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!response.ok) throw new Error(await response.text());
+  return response.json();
+};
+
+// Keeps the hash, which carries a connection request from another computer (#connect=…).
+const reload = () => location.reload();
+
 document.getElementById("login").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const error = document.getElementById("error");
-  error.hidden = true;
-  const response = await fetch("/api/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ password: document.getElementById("password").value }),
-  });
-  if (response.ok) return location.reload();
-  error.textContent = await response.text();
-  error.hidden = false;
+  showError("");
+  try {
+    await postJSON("/api/login", { password: document.getElementById("password").value });
+    reload();
+  } catch (error) {
+    showError(error.message);
+  }
 });
+
+document.getElementById("passkey-button").addEventListener("click", async () => {
+  showError("");
+  try {
+    const options = await postJSON("/api/passkeys/login/options", {});
+    const credential = await navigator.credentials.get({
+      publicKey: { challenge: decode(options.challenge), rpId: options.rpId, userVerification: "preferred" },
+    });
+    const response = credential.response;
+    await postJSON("/api/passkeys/login", {
+      id: credential.id,
+      clientDataJSON: encode(response.clientDataJSON),
+      authenticatorData: encode(response.authenticatorData),
+      signature: encode(response.signature),
+    });
+    reload();
+  } catch (error) {
+    showError(error.message);
+  }
+});
+
+(async () => {
+  let auth = { passkeys: false, httpsURL: null };
+  try {
+    auth = await (await fetch("/api/auth", { cache: "no-store" })).json();
+  } catch (error) {
+    showError(`Could not load sign-in options: ${error.message}`);
+  }
+  const isHttps = location.protocol === "https:";
+  if (!auth.passkeys) {
+    document.getElementById("login").hidden = false;
+    document.getElementById("password").focus();
+  } else if (isHttps) {
+    document.getElementById("passkey").hidden = false;
+  } else {
+    // WebAuthn needs HTTPS, which `tailscale serve` provides.
+    const https = document.getElementById("https");
+    https.hidden = false;
+    if (auth.httpsURL) {
+      https.append("Sign in with a passkey at ", Object.assign(document.createElement("a"), { href: `${auth.httpsURL}/${location.hash}`, textContent: auth.httpsURL }), ".");
+    } else {
+      https.textContent = "Sign in with a passkey needs HTTPS, but tailscale serve is not set up on this computer.";
+    }
+  }
+})();
 </script>
 </body>
 </html>

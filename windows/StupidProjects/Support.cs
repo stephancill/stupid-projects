@@ -13,6 +13,7 @@ public static class Paths
     public static readonly string DataDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "StupidProjects");
     public static readonly string PasswordFile = Path.Combine(DataDirectory, "web-password");
+    public static readonly string PasskeysFile = Path.Combine(DataDirectory, "passkeys.json");
     public static readonly string SettingsFile = Path.Combine(DataDirectory, "settings.json");
     public static readonly string LogFile = Path.Combine(DataDirectory, "StupidProjects.log");
 }
