@@ -28,6 +28,7 @@ public sealed partial class WebServer
 
     readonly string password;
     readonly string sessionToken;
+    readonly Passkeys passkeys = new();
     readonly ConcurrentDictionary<Guid, Channel<string>> eventStreams = new();
     readonly ConcurrentDictionary<string, (string? Url, DateTimeOffset CheckedAt)> remoteUrls = new();
     readonly SemaphoreSlim refreshGate = new(1, 1);
@@ -105,9 +106,10 @@ public sealed partial class WebServer
         }
         // Pages served by another instance call this one cross-origin. Only origins on hosts that pass the
         // same check as `Host` are allowed, and cross-origin requests must use a bearer token: the session
-        // cookie only counts for same-origin requests.
+        // cookie only counts for same-origin requests. `tailscale serve` keeps `Host`, so the page's own origin
+        // is `https://<Host>` through it and `http://<Host>` on the plain port.
         var origin = request.Headers.Origin.ToString();
-        var isCrossOrigin = origin.Length > 0 && origin != $"http://{host}";
+        var isCrossOrigin = origin.Length > 0 && origin != $"http://{host}" && origin != $"https://{host}";
         if (isCrossOrigin)
         {
             if (!IsAllowedOrigin(origin))
@@ -153,6 +155,26 @@ public sealed partial class WebServer
                 SetSessionCookie(response, "", TimeSpan.Zero);
                 await Json(response, 200, new JsonObject());
                 return;
+            case ("GET", "/api/auth"):
+                await Json(response, 200, new JsonObject
+                {
+                    ["passkeys"] = passkeys.Any(),
+                    ["httpsURL"] = await Task.Run(Tailscale.HttpsUrl),
+                });
+                return;
+            case ("POST", "/api/passkeys/login/options"):
+                {
+                    if (PasskeyRpId(context) is not { } rpId)
+                    {
+                        await Text(response, 400, await Task.Run(PasskeysNeedHttps));
+                        return;
+                    }
+                    await Json(response, 200, new JsonObject { ["challenge"] = passkeys.NewChallenge("webauthn.get", rpId), ["rpId"] = rpId });
+                    return;
+                }
+            case ("POST", "/api/passkeys/login"):
+                await PasskeyLogin(context);
+                return;
         }
         if (!IsAuthenticated(request, isCrossOrigin))
         {
@@ -179,6 +201,51 @@ public sealed partial class WebServer
             case ("GET", "/events"):
                 await EventStream(context);
                 break;
+            case ("POST", "/api/token"):
+                // For the connect popup, which hands the token to a page on another instance. Same-origin
+                // only: other pages already have the token they would ask for.
+                if (isCrossOrigin)
+                {
+                    await Text(response, 403, "Same-origin only");
+                    break;
+                }
+                await Json(response, 200, new JsonObject { ["token"] = sessionToken });
+                break;
+            case ("POST", "/api/passkeys/register/options"):
+                {
+                    if (isCrossOrigin || PasskeyRpId(context) is not { } rpId)
+                    {
+                        await Text(response, 400, await Task.Run(PasskeysNeedHttps));
+                        break;
+                    }
+                    await Json(response, 200, new JsonObject
+                    {
+                        ["challenge"] = passkeys.NewChallenge("webauthn.create", rpId),
+                        ["rpId"] = rpId,
+                        ["userId"] = Base64Url.Encode(RandomNumberGenerator.GetBytes(16)),
+                        ["userName"] = $"stupid projects ({rpId.Split('.')[0]})",
+                        ["credentialIds"] = new JsonArray(passkeys.Load().Where(p => p.RpId == rpId).Select(p => (JsonNode)p.Id!).ToArray()),
+                    });
+                    break;
+                }
+            case ("POST", "/api/passkeys/register"):
+                {
+                    var body = await ReadJson(request);
+                    if (isCrossOrigin || PasskeyRpId(context) is not { } rpId || body == null)
+                    {
+                        await Text(response, 400, await Task.Run(PasskeysNeedHttps));
+                        break;
+                    }
+                    if (passkeys.Register(body, rpId) is { } error)
+                    {
+                        Log.Event($"web passkey registration failed error={error}");
+                        await Text(response, 400, error);
+                        break;
+                    }
+                    Log.Event($"web passkey registered rpId={rpId}");
+                    await Json(response, 200, new JsonObject());
+                    break;
+                }
             case ("POST", "/api/sessions"):
                 {
                     var body = await ReadJson(request);
@@ -267,6 +334,12 @@ public sealed partial class WebServer
             await Text(context.Response, 400, "Expected {\"password\": string}");
             return;
         }
+        // Passwords are off once a passkey exists. Deleting passkeys.json turns them back on.
+        if (passkeys.Any())
+        {
+            await Text(context.Response, 403, "Passwords are off because a passkey is registered. Sign in with a passkey.");
+            return;
+        }
         if (!ConstantTimeEquals(body["password"]!.GetValue<string>(), password))
         {
             Log.Event($"web login failed remote={context.Connection.RemoteIpAddress}");
@@ -280,7 +353,43 @@ public sealed partial class WebServer
         await Json(context.Response, 200, new JsonObject { ["token"] = sessionToken });
     }
 
-    /// No `Secure` flag: the app is served over plain HTTP, which Tailscale's WireGuard tunnel encrypts.
+    async Task PasskeyLogin(HttpContext context)
+    {
+        var body = await ReadJson(context.Request);
+        if (PasskeyRpId(context) is not { } rpId || body == null)
+        {
+            await Text(context.Response, 400, await Task.Run(PasskeysNeedHttps));
+            return;
+        }
+        if (passkeys.Verify(body, rpId) is { } error)
+        {
+            Log.Event($"web passkey login failed error={error}");
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            await Text(context.Response, 401, error);
+            return;
+        }
+        Log.Event($"web passkey login succeeded rpId={rpId}");
+        SetSessionCookie(context.Response, sessionToken, SessionCookieMaxAge);
+        await Json(context.Response, 200, new JsonObject { ["token"] = sessionToken });
+    }
+
+    /// The WebAuthn RP ID when the request came through `tailscale serve` over HTTPS (a loopback peer with
+    /// `X-Forwarded-Proto: https`): the `Host` name, which must be a MagicDNS name. Browsers only allow
+    /// WebAuthn on HTTPS with a domain RP ID.
+    static string? PasskeyRpId(HttpContext context)
+    {
+        var remote = context.Connection.RemoteIpAddress;
+        if (remote == null || !IPAddress.IsLoopback(remote.IsIPv4MappedToIPv6 ? remote.MapToIPv4() : remote)) return null;
+        if (context.Request.Headers["X-Forwarded-Proto"] != "https") return null;
+        var name = context.Request.Headers.Host.ToString().Split(':', 2)[0].ToLowerInvariant();
+        return name.EndsWith(".ts.net", StringComparison.Ordinal) ? name : null;
+    }
+
+    static string PasskeysNeedHttps() => Tailscale.HttpsUrl() is { } url
+        ? $"Passkeys only work on {url}"
+        : $"Passkeys need HTTPS. Run: tailscale serve --bg --https=443 http://127.0.0.1:{Port}";
+
+    /// No `Secure` flag: the app is also served over plain HTTP, which Tailscale's WireGuard tunnel encrypts.
     static void SetSessionCookie(HttpResponse response, string value, TimeSpan maxAge) =>
         response.Headers.Append("Set-Cookie", $"{SessionCookieName}={value}; Path=/; Max-Age={(int)maxAge.TotalSeconds}; HttpOnly; SameSite=Strict");
 

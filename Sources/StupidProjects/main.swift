@@ -103,8 +103,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
+    /// The `tailscale serve` HTTPS address when there is one, since passkeys only work there. Looked up off the
+    /// main thread because it runs the Tailscale CLI.
     @objc private func openWebApp() {
-        NSWorkspace.shared.open(webServerURL)
+        DispatchQueue.global().async {
+            let url = TailscaleServe.shared.httpsURL.flatMap(URL.init(string:)) ?? webServerURL
+            Task { @MainActor in NSWorkspace.shared.open(url) }
+        }
     }
 
     @objc private func copyWebAppPassword() {

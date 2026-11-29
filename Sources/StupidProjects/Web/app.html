@@ -18,10 +18,13 @@
   input { font-size: 1rem; padding: 0.4rem; }
   input[type=search] { width: 100%; box-sizing: border-box; }
   button, select { font-size: 0.9rem; white-space: nowrap; }
+  .banner { background: #fff6d6; border: 1px solid #e6d28a; padding: 0.5rem 0.75rem; margin: 0 0 1rem; display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
+  @media (prefers-color-scheme: dark) { .banner { background: #3a3315; border-color: #6b5d24; } }
 </style>
 </head>
 <body>
 <h1>stupid projects</h1>
+<div id="passkey-banner" class="banner" hidden></div>
 <input id="filter" type="search" placeholder="Filter projects" autocomplete="off">
 <h3>New project</h3>
 <form id="new-project">
@@ -31,15 +34,13 @@
 </form>
 <div id="instances"></div>
 <h2>Add connection</h2>
-<p class="meta">Connect to stupid projects on another computer by its Tailscale IP or name. The connection is saved in this browser.</p>
+<p class="meta">Connect to stupid projects on another computer by its Tailscale name. It opens in a popup to sign in and approve the connection, which is saved in this browser.</p>
 <form id="add-connection">
-  <input id="connection-address" placeholder="100.x.y.z or name[:port]" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
-  <input id="connection-password" type="password" placeholder="Its password" autocomplete="off" required>
+  <input id="connection-address" placeholder="Tailscale name, like my-pc" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
   <button id="connection-submit" type="submit">Connect</button>
 </form>
-<p><button id="logout">Log out</button></p>
+<p class="actions"><button id="add-passkey" hidden>Add passkey</button><button id="logout">Log out</button></p>
 <script>
-const defaultPort = 7447;
 const connectionsKey = "stupid-projects:connections";
 const pending = new Set();
 
@@ -62,7 +63,20 @@ const relativeTime = (ms) => {
 
 const lastPathSegment = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 
-// Saved connections: { [host:port]: { token, wakeMAC? } }, keyed by address.
+const encode = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const decode = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+
+// { passkeys, httpsURL } from /api/auth, loaded at startup.
+let auth = { passkeys: false, httpsURL: null };
+const isHttps = location.protocol === "https:";
+// The tailnet's MagicDNS suffix (like tailxxxx.ts.net), for expanding short names.
+const tailnetSuffix = () => {
+  const host = location.hostname.endsWith(".ts.net") ? location.hostname : auth.httpsURL ? new URL(auth.httpsURL).hostname : "";
+  return host.split(".").slice(1).join(".");
+};
+
+// Saved connections: { [key]: { base?, token, wakeMAC? } }. The key is the base URL (https://<name>); older
+// connections are keyed by host:port and have no base, meaning http://<key>.
 const loadConnections = () => {
   try {
     const value = JSON.parse(localStorage.getItem(connectionsKey) ?? "{}");
@@ -78,22 +92,133 @@ const saveConnection = (address, connection) => {
   localStorage.setItem(connectionsKey, JSON.stringify(connections));
 };
 
-const normalizeAddress = (input) => {
-  const value = input.trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
-  if (!value) throw new Error("Enter an address");
-  const hasPort = value.startsWith("[") ? /\]:\d+$/.test(value) : /:\d+$/.test(value) && value.split(":").length === 2;
-  if (hasPort) return value;
-  return value.includes(":") && !value.startsWith("[") ? `[${value}]:${defaultPort}` : `${value}:${defaultPort}`;
+// Other instances are reached through `tailscale serve` at https://<MagicDNS name>, so they can use passkeys.
+// Short names get this tailnet's suffix.
+const connectionBase = (input) => {
+  let name = input.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(name) || /^[\d.]+$/.test(name)) throw new Error("Enter the computer's Tailscale name, like my-pc");
+  if (!name.includes(".")) {
+    const suffix = tailnetSuffix();
+    if (!suffix) throw new Error("Enter the full Tailscale name, like my-pc.tailxxxx.ts.net");
+    name = `${name}.${suffix}`;
+  }
+  return `https://${name}`;
 };
 
 // The computer serving this page, then saved connections. Each instance streams its own state.
 const instances = [{ id: "local", base: "", address: location.host, status: "connecting" }];
-for (const [address, connection] of Object.entries(loadConnections())) {
-  if (address !== location.host) instances.push(remoteInstance(address, connection));
+for (const [key, connection] of Object.entries(loadConnections())) {
+  const instance = remoteInstance(key, connection);
+  if (instance.base !== location.origin) instances.push(instance);
 }
-function remoteInstance(address, connection) {
-  return { id: address, base: `http://${address}`, address, token: connection.token, status: "connecting" };
+function remoteInstance(key, connection) {
+  const base = connection.base ?? `http://${key}`;
+  return { id: key, base, address: new URL(base).host, token: connection.token, status: "connecting" };
 }
+
+// Signs in to another instance in a popup (WebAuthn can't be used cross-origin). The popup opens
+// <base>/#connect=<this origin>, signs in there, asks to approve, and posts its token back.
+const connectTo = (base) => new Promise((resolve, reject) => {
+  const popup = window.open(`${base}/#connect=${encodeURIComponent(location.origin)}`, "_blank", "popup,width=520,height=640");
+  if (!popup) return reject(new Error("The popup was blocked. Allow popups for this page and try again"));
+  let done = false;
+  const finish = (callback) => {
+    if (done) return;
+    done = true;
+    removeEventListener("message", onMessage);
+    clearInterval(watcher);
+    callback();
+  };
+  const onMessage = (event) => {
+    if (event.origin !== base || event.source !== popup || typeof event.data?.stupidProjectsToken !== "string") return;
+    finish(() => resolve(event.data.stupidProjectsToken));
+  };
+  // The token message can arrive just after the popup closes, so give it a moment.
+  const watcher = setInterval(() => {
+    if (popup.closed) setTimeout(() => finish(() => reject(new Error("The connection was not approved"))), 1000);
+  }, 500);
+  addEventListener("message", onMessage);
+});
+
+// Opener origins a connect popup may hand its token to: pages on this tailnet's HTTPS names, or on localhost.
+const isAllowedConnectOrigin = (origin) => {
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.origin !== origin) return false;
+  const suffix = tailnetSuffix();
+  if (url.protocol === "https:" && suffix && url.hostname.endsWith(`.${suffix}`) && !url.port) return true;
+  return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+};
+
+// This page was opened by another computer's Add connection: approve, then send it this computer's token.
+const handleConnectRequest = async () => {
+  const origin = new URLSearchParams(location.hash.slice(1)).get("connect");
+  if (!origin) return;
+  history.replaceState(null, "", location.pathname);
+  if (!isAllowedConnectOrigin(origin)) return alert(`Refusing to connect ${origin}: only pages on this tailnet or localhost can connect.`);
+  if (!window.opener) return alert("This connection request has no page to answer. Use Add connection on the other computer again.");
+  if (!confirm(`Let ${origin} use stupid projects on ${location.host}? It will be able to start and stop Claude sessions here.`)) return window.close();
+  try {
+    const { token } = await request(instances[0], "/api/token", {});
+    window.opener.postMessage({ stupidProjectsToken: token }, origin);
+    window.close();
+  } catch (error) {
+    alert(error.message);
+  }
+};
+
+const registerPasskey = async () => {
+  try {
+    const options = await request(instances[0], "/api/passkeys/register/options", {});
+    const credential = await navigator.credentials.create({
+      publicKey: {
+        rp: { id: options.rpId, name: "stupid projects" },
+        user: { id: decode(options.userId), name: options.userName, displayName: options.userName },
+        challenge: decode(options.challenge),
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        excludeCredentials: options.credentialIds.map((id) => ({ type: "public-key", id: decode(id) })),
+        authenticatorSelection: { residentKey: "required", userVerification: "preferred" },
+      },
+    });
+    const response = credential.response;
+    await request(instances[0], "/api/passkeys/register", {
+      id: credential.id,
+      clientDataJSON: encode(response.clientDataJSON),
+      authenticatorData: encode(response.getAuthenticatorData()),
+      publicKey: encode(response.getPublicKey()),
+      publicKeyAlgorithm: response.getPublicKeyAlgorithm(),
+    });
+    const first = !auth.passkeys;
+    auth.passkeys = true;
+    renderPasskeys();
+    alert(first ? "Passkey registered. Passwords are now off for this computer." : "Passkey added.");
+  } catch (error) {
+    if (error.name !== "NotAllowedError") alert(error.message);
+  }
+};
+
+const renderPasskeys = () => {
+  const banner = document.getElementById("passkey-banner");
+  const link = auth.httpsURL && el("a", { href: auth.httpsURL, textContent: auth.httpsURL });
+  let content = null;
+  if (!isHttps) {
+    content = link
+      ? ["Passkeys and connections work on ", link, "."]
+      : ["Passkeys need HTTPS. Run tailscale serve --bg --https=443 http://127.0.0.1:7447 on this computer."];
+  } else if (!auth.passkeys) {
+    content = [
+      el("span", { textContent: "Passwords are still on. Register a passkey to turn them off." }),
+      el("button", { textContent: "Register a passkey", onclick: registerPasskey }),
+    ];
+  }
+  banner.hidden = !content;
+  banner.replaceChildren(...(content ?? []));
+  document.getElementById("add-passkey").hidden = !(isHttps && auth.passkeys);
+};
 
 const authHeaders = (instance) => (instance.token ? { Authorization: `Bearer ${instance.token}` } : {});
 
@@ -182,8 +307,8 @@ const receive = (instance, state) => {
   instance.updatedAt = Date.now();
   // Remember the computer's MAC address so it can be woken while it sleeps.
   const wakeMAC = state.host?.wakeMACs?.[0];
-  if (instance.id !== "local" && wakeMAC && loadConnections()[instance.address]?.wakeMAC !== wakeMAC) {
-    saveConnection(instance.address, { ...loadConnections()[instance.address], token: instance.token, wakeMAC });
+  if (instance.id !== "local" && wakeMAC && loadConnections()[instance.id]?.wakeMAC !== wakeMAC) {
+    saveConnection(instance.id, { ...loadConnections()[instance.id], token: instance.token, wakeMAC });
   }
   render();
 };
@@ -255,7 +380,7 @@ const renderProjects = (instance, query) => {
 
 const renderActions = (instance) => {
   if (instance.id === "local") return null;
-  const wakeMAC = loadConnections()[instance.address]?.wakeMAC;
+  const wakeMAC = loadConnections()[instance.id]?.wakeMAC;
   const wakeKey = `${instance.id}:wake`;
   const wake = instance.status === "offline" && wakeMAC
     ? el("button", {
@@ -271,25 +396,22 @@ const renderActions = (instance) => {
       })
     : null;
   const login = instance.status === "login"
-    ? el("form", {
-        onsubmit: async (event) => {
-          event.preventDefault();
-          const password = event.target.elements.password.value;
+    ? el("button", {
+        textContent: "Sign in",
+        onclick: async () => {
           try {
-            await addConnection({ address: instance.address, password });
+            await addConnection(instance.id, instance.base);
           } catch (error) {
             alert(error.message);
           }
         },
-      },
-      el("input", { name: "password", type: "password", placeholder: "Password", required: true, autocomplete: "off" }),
-      el("button", { type: "submit", textContent: "Log in" }))
+      })
     : null;
   const remove = el("button", {
     textContent: "Remove",
     onclick: () => {
       if (!confirm(`Remove the connection to ${instance.address}?`)) return;
-      saveConnection(instance.address, null);
+      saveConnection(instance.id, null);
       instance.removed = true;
       instance.controller?.abort();
       instances.splice(instances.indexOf(instance), 1);
@@ -318,23 +440,17 @@ const render = () => {
   if ([...select.options].some((option) => option.value === selected)) select.value = selected;
 };
 
-const addConnection = async ({ address, password }) => {
-  address = normalizeAddress(address);
-  if (address === location.host) throw new Error("That is this computer");
-  const response = await fetch(`http://${address}/api/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ password }),
-  }).catch((error) => { throw new Error(`Could not reach ${address}: ${error.message}`); });
-  if (!response.ok) throw new Error(await response.text());
-  const { token } = await response.json();
-  saveConnection(address, { ...loadConnections()[address], token });
-  let instance = instances.find((candidate) => candidate.id === address);
+// Must be called from a click, since it opens a popup. `key` is the saved connection's key.
+const addConnection = async (key, base) => {
+  if (base === location.origin) throw new Error("That is this computer");
+  const token = await connectTo(base);
+  saveConnection(key, { ...loadConnections()[key], base, token });
+  let instance = instances.find((candidate) => candidate.id === key);
   if (instance) {
     instance.controller?.abort();
     Object.assign(instance, { token, status: "connecting" });
   } else {
-    instance = remoteInstance(address, { token });
+    instance = remoteInstance(key, { base, token });
     instances.push(instance);
   }
   render();
@@ -342,15 +458,14 @@ const addConnection = async ({ address, password }) => {
 };
 
 document.getElementById("filter").addEventListener("input", render);
+document.getElementById("add-passkey").addEventListener("click", registerPasskey);
 document.getElementById("add-connection").addEventListener("submit", async (event) => {
   event.preventDefault();
   const submit = document.getElementById("connection-submit");
   submit.disabled = true;
   try {
-    await addConnection({
-      address: document.getElementById("connection-address").value,
-      password: document.getElementById("connection-password").value,
-    });
+    const base = connectionBase(document.getElementById("connection-address").value);
+    await addConnection(base, base);
     event.target.reset();
   } catch (error) {
     alert(error.message);
@@ -384,6 +499,14 @@ document.getElementById("logout").addEventListener("click", async () => {
 render();
 for (const instance of instances) connect(instance);
 setInterval(render, 30000);
+fetch("/api/auth", { cache: "no-store" })
+  .then((response) => response.json())
+  .then((value) => {
+    auth = value;
+    renderPasskeys();
+  })
+  .catch(() => {})
+  .finally(handleConnectRequest);
 </script>
 </body>
 </html>

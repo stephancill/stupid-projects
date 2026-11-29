@@ -31,6 +31,7 @@ final class WebServer: @unchecked Sendable {
     /// restarts and are invalidated when the password changes.
     private var sessionToken = ""
     private var password = ""
+    private let passkeys = PasskeyStore()
 
     /// Calls `onFailure` if the password cannot be loaded or the listener cannot bind, for example when
     /// the port is already in use.
@@ -131,8 +132,10 @@ final class WebServer: @unchecked Sendable {
         // Pages served by another stupid projects instance call this one cross-origin (CORS). Only origins
         // on hosts that pass the same check as `Host` are allowed, and cross-origin requests must
         // authenticate with a bearer token: the session cookie only counts for same-origin requests.
+        // `tailscale serve` keeps `Host`, so the page's own origin is `https://<Host>` through it and
+        // `http://<Host>` on the plain port.
         let origin = request.headers["origin"]
-        let isCrossOrigin = origin != nil && origin != "http://\(host)"
+        let isCrossOrigin = origin != nil && origin != "http://\(host)" && origin != "https://\(host)"
         if let origin, isCrossOrigin, !isAllowedOrigin(origin) {
             return respond(Reply(connection: connection), status: "403 Forbidden", text: "Forbidden origin")
         }
@@ -165,6 +168,20 @@ final class WebServer: @unchecked Sendable {
             return login(request, reply: reply)
         case ("POST", "/api/logout"):
             return respond(reply, status: "200 OK", json: [:], headers: [sessionCookie(value: "", maxAge: 0)])
+        case ("GET", "/api/auth"):
+            return DispatchQueue.global().async {
+                self.respond(reply, status: "200 OK", json: [
+                    "passkeys": self.passkeys.hasPasskeys,
+                    "httpsURL": TailscaleServe.shared.httpsURL.map { $0 as Any } ?? NSNull(),
+                ])
+            }
+        case ("POST", "/api/passkeys/login/options"):
+            guard let rpId = passkeyRPID(request, reply: reply) else {
+                return DispatchQueue.global().async { self.respond(reply, status: "400 Bad Request", text: passkeysNeedHTTPS()) }
+            }
+            return respond(reply, status: "200 OK", json: ["challenge": passkeys.newChallenge(type: "webauthn.get", rpId: rpId), "rpId": rpId])
+        case ("POST", "/api/passkeys/login"):
+            return passkeyLogin(request, reply: reply)
         default:
             break
         }
@@ -185,6 +202,34 @@ final class WebServer: @unchecked Sendable {
             }
         case ("GET", "/events"):
             openEventStream(reply: reply)
+        case ("POST", "/api/token"):
+            // For the connect popup, which hands the token to a page on another instance. Same-origin only:
+            // other pages already have the token they would ask for.
+            guard !isCrossOrigin else { return respond(reply, status: "403 Forbidden", text: "Same-origin only") }
+            respond(reply, status: "200 OK", json: ["token": sessionToken])
+        case ("POST", "/api/passkeys/register/options"):
+            guard !isCrossOrigin, let rpId = passkeyRPID(request, reply: reply) else {
+                return DispatchQueue.global().async { self.respond(reply, status: "400 Bad Request", text: passkeysNeedHTTPS()) }
+            }
+            let userId = base64URLEncode(SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) })
+            let credentialIds = ((try? passkeys.load()) ?? []).filter { $0.rpId == rpId }.map(\.id)
+            respond(reply, status: "200 OK", json: [
+                "challenge": passkeys.newChallenge(type: "webauthn.create", rpId: rpId),
+                "rpId": rpId,
+                "userId": userId,
+                "userName": "stupid projects (\(rpId.split(separator: ".").first ?? ""))",
+                "credentialIds": credentialIds,
+            ])
+        case ("POST", "/api/passkeys/register"):
+            guard !isCrossOrigin, let rpId = passkeyRPID(request, reply: reply), let body = jsonObject(request.body) else {
+                return DispatchQueue.global().async { self.respond(reply, status: "400 Bad Request", text: passkeysNeedHTTPS()) }
+            }
+            if let error = passkeys.register(body, rpId: rpId) {
+                logEvent("web passkey registration failed error=\(error)")
+                return respond(reply, status: "400 Bad Request", text: error)
+            }
+            logEvent("web passkey registered rpId=\(rpId)")
+            respond(reply, status: "200 OK", json: [:])
         case ("POST", "/api/sessions"):
             guard let body = jsonObject(request.body), let path = body["path"] as? String else {
                 return respond(reply, status: "400 Bad Request", text: "Expected {\"path\": string}")
@@ -245,6 +290,10 @@ final class WebServer: @unchecked Sendable {
         guard let body = jsonObject(request.body), let attempt = body["password"] as? String else {
             return respond(reply, status: "400 Bad Request", text: "Expected {\"password\": string}")
         }
+        // Passwords are off once a passkey exists. Deleting passkeys.json turns them back on.
+        guard !passkeys.hasPasskeys else {
+            return respond(reply, status: "403 Forbidden", text: "Passwords are off because a passkey is registered. Sign in with a passkey.")
+        }
         guard constantTimeEquals(attempt, password) else {
             logEvent("web login failed endpoint=\(reply.connection.endpoint)")
             queue.asyncAfter(deadline: .now() + 1) {
@@ -257,7 +306,22 @@ final class WebServer: @unchecked Sendable {
         respond(reply, status: "200 OK", json: ["token": sessionToken], headers: [sessionCookie(value: sessionToken, maxAge: sessionCookieMaxAge)])
     }
 
-    /// No `Secure` flag: the app is served over plain HTTP, which Tailscale's WireGuard tunnel encrypts.
+    private func passkeyLogin(_ request: HTTPRequest, reply: Reply) {
+        guard let rpId = passkeyRPID(request, reply: reply), let body = jsonObject(request.body) else {
+            return DispatchQueue.global().async { self.respond(reply, status: "400 Bad Request", text: passkeysNeedHTTPS()) }
+        }
+        if let error = passkeys.verify(body, rpId: rpId) {
+            logEvent("web passkey login failed error=\(error)")
+            queue.asyncAfter(deadline: .now() + 1) {
+                self.respond(reply, status: "401 Unauthorized", text: error)
+            }
+            return
+        }
+        logEvent("web passkey login succeeded rpId=\(rpId)")
+        respond(reply, status: "200 OK", json: ["token": sessionToken], headers: [sessionCookie(value: sessionToken, maxAge: sessionCookieMaxAge)])
+    }
+
+    /// No `Secure` flag: the app is also served over plain HTTP, which Tailscale's WireGuard tunnel encrypts.
     private func sessionCookie(value: String, maxAge: Int) -> String {
         "Set-Cookie: \(sessionCookieName)=\(value); Path=/; Max-Age=\(maxAge); HttpOnly; SameSite=Strict"
     }
@@ -510,6 +574,34 @@ private func isAllowedPeer(_ host: NWEndpoint.Host) -> Bool {
     default:
         return false
     }
+}
+
+/// The WebAuthn RP ID when the request came through `tailscale serve` over HTTPS (a loopback peer with
+/// `X-Forwarded-Proto: https`): the `Host` name, which must be a MagicDNS name. Browsers only allow WebAuthn on
+/// HTTPS with a domain RP ID.
+private func passkeyRPID(_ request: HTTPRequest, reply: Reply) -> String? {
+    guard case let .hostPort(peer, _) = reply.connection.endpoint else { return nil }
+    let isLoopback: Bool
+    switch peer {
+    case let .ipv4(address):
+        isLoopback = address.isLoopback
+    case let .ipv6(address):
+        isLoopback = address.isLoopback || address.asIPv4?.isLoopback == true
+    default:
+        isLoopback = false
+    }
+    guard isLoopback, request.headers["x-forwarded-proto"] == "https",
+          let name = request.headers["host"]?.split(separator: ":", maxSplits: 1).first?.lowercased(),
+          name.hasSuffix(".ts.net")
+    else {
+        return nil
+    }
+    return name
+}
+
+private func passkeysNeedHTTPS() -> String {
+    if let url = TailscaleServe.shared.httpsURL { return "Passkeys only work on \(url)" }
+    return "Passkeys need HTTPS. Run: tailscale serve --bg --https=443 http://127.0.0.1:\(webServerPort)"
 }
 
 /// Guards against DNS rebinding: an attacker's page can only reach the server under a name the attacker

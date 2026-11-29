@@ -148,8 +148,9 @@ sealed class TrayContext : ApplicationContext
         }
     }
 
+    /// The `tailscale serve` HTTPS address when there is one, since passkeys only work there.
     static void OpenWebApp() =>
-        System.Diagnostics.Process.Start(new ProcessStartInfo($"http://127.0.0.1:{WebServer.Port}") { UseShellExecute = true });
+        System.Diagnostics.Process.Start(new ProcessStartInfo(Tailscale.HttpsUrl() ?? $"http://127.0.0.1:{WebServer.Port}") { UseShellExecute = true });
 
     static string RelativeTime(DateTimeOffset date)
     {

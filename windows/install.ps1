@@ -41,10 +41,24 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 
+# Serve the web app over HTTPS at https://<MagicDNS name> for passkeys (WebAuthn needs HTTPS and a domain).
+# Tailscale proxies from 127.0.0.1 and keeps the Host header. Needs HTTPS certificates enabled for the tailnet.
+$tailscale = Get-Command tailscale -ErrorAction SilentlyContinue
+$tailscalePath = if ($tailscale) { $tailscale.Source } else { Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe' }
+if (Test-Path $tailscalePath) {
+    & $tailscalePath serve --bg --https=443 "http://127.0.0.1:$port" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "tailscale serve failed with exit code $LASTEXITCODE, so passkeys won't work" }
+} else {
+    Write-Warning 'Tailscale not found, so the web app has no HTTPS address and passkeys will not work'
+}
+
 # New projects from the web app are created here.
 New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE 'environments\personal') | Out-Null
 
 Start-ScheduledTask -TaskName $taskName
 Start-Sleep -Seconds 3
 if (-not (Get-Process StupidProjects -ErrorAction SilentlyContinue)) { throw 'stupid projects did not start. Is a user signed in at the console?' }
-Write-Output "Installed $exe and started it. Web app: http://127.0.0.1:$port (password in $env:APPDATA\StupidProjects\web-password)"
+$serve = if (Test-Path $tailscalePath) { & $tailscalePath serve status --json 2>$null | ConvertFrom-Json -ErrorAction SilentlyContinue }
+$httpsHost = if ($serve -and $serve.Web) { ($serve.Web.PSObject.Properties.Name | Where-Object { $_ -like '*:443' } | Select-Object -First 1) -replace ':443$', '' }
+$url = if ($httpsHost) { "https://$httpsHost" } else { "http://127.0.0.1:$port" }
+Write-Output "Installed $exe and started it. Web app: $url (password in $env:APPDATA\StupidProjects\web-password until a passkey is registered)"
