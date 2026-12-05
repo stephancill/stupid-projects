@@ -65,6 +65,27 @@ func runClaude(args []string, directory string) commandResult {
 	return runProcess(executable, args, directory)
 }
 
+// openCodeExecutable is OpenCode 2's binary: opencode2.exe on PATH, then Bun's global bin folder.
+func openCodeExecutable() (string, error) {
+	if path, err := exec.LookPath("opencode2.exe"); err == nil {
+		return path, nil
+	}
+	home, _ := os.UserHomeDir()
+	candidate := filepath.Join(home, ".bun", "bin", "opencode2.exe")
+	if _, err := os.Stat(candidate); err == nil {
+		return candidate, nil
+	}
+	return "", errors.New("opencode2.exe was not found on PATH or in ~/.bun/bin")
+}
+
+func runOpenCode(args []string, directory string) commandResult {
+	executable, err := openCodeExecutable()
+	if err != nil {
+		return commandResult{"", err.Error(), -1}
+	}
+	return runProcess(executable, args, directory)
+}
+
 func hostName() string {
 	name, err := os.Hostname()
 	if err != nil {

@@ -286,26 +286,28 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{})
 	case "POST /api/sessions":
 		var request struct {
-			Path *string `json:"path"`
+			Path  *string `json:"path"`
+			Agent string  `json:"agent"`
 		}
-		if json.Unmarshal(body, &request) != nil || request.Path == nil {
-			text(w, http.StatusBadRequest, `Expected {"path": string}`)
+		if json.Unmarshal(body, &request) != nil || request.Path == nil || !isValidAgent(request.Agent) {
+			text(w, http.StatusBadRequest, `Expected {"path": string, "agent"?: "claude" | "opencode"}`)
 			return
 		}
-		s.spawnSession(w, *request.Path, "")
+		s.spawnSession(w, *request.Path, request.Agent, "")
 	case "POST /api/projects":
 		var request struct {
-			Name *string `json:"name"`
+			Name  *string `json:"name"`
+			Agent string  `json:"agent"`
 		}
-		if json.Unmarshal(body, &request) != nil || request.Name == nil {
-			text(w, http.StatusBadRequest, `Expected {"name": string}`)
+		if json.Unmarshal(body, &request) != nil || request.Name == nil || !isValidAgent(request.Agent) {
+			text(w, http.StatusBadRequest, `Expected {"name": string, "agent"?: "claude" | "opencode"}`)
 			return
 		}
 		if !isValidProjectName(*request.Name) {
 			text(w, http.StatusBadRequest, projectNameRule)
 			return
 		}
-		s.createProject(w, *request.Name)
+		s.createProject(w, *request.Name, request.Agent)
 	case "POST /api/sessions/stop":
 		var request struct {
 			ID string `json:"id"`
@@ -427,9 +429,13 @@ func setSessionCookie(w http.ResponseWriter, value string, maxAge int) {
 
 var backgroundedPattern = regexp.MustCompile(`backgrounded · ([0-9a-f]+)`)
 
-// spawnSession runs `claude --bg --remote-control <name>` in a known project, or in a folder directly inside
-// newProjectsRoot. The session runs under Claude Code's own background service, so it outlives this app.
-func (s *server) spawnSession(w http.ResponseWriter, path, failurePrefix string) {
+// isValidAgent: which agent a new session uses. Empty means Claude Code.
+func isValidAgent(agent string) bool { return agent == "" || agent == "claude" || agent == "opencode" }
+
+// spawnSession starts a session in a known project, or in a folder directly inside newProjectsRoot. Claude Code:
+// `claude --bg --remote-control <name>`, under Claude Code's own background service, so it outlives this app.
+// OpenCode: a session in opencode2's background service, answered with a link to it in OpenCode's web app.
+func (s *server) spawnSession(w http.ResponseWriter, path, agent, failurePrefix string) {
 	var name string
 	if p, found := findProject(path); found {
 		name, path = p.displayName(), p.Path
@@ -437,6 +443,16 @@ func (s *server) spawnSession(w http.ResponseWriter, path, failurePrefix string)
 		name = filepath.Base(filepath.Clean(path))
 	} else {
 		text(w, http.StatusNotFound, "Unknown project "+path)
+		return
+	}
+	if agent == "opencode" {
+		id, link, err := openCodeSession(path, name)
+		logEvent(fmt.Sprintf("web spawn opencode path=%s id=%s error=%v", path, id, err))
+		if err != nil {
+			text(w, http.StatusInternalServerError, failurePrefix+err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "path": path, "url": link})
 		return
 	}
 	result := runClaude([]string{"--bg", "--remote-control", name, "--name", name}, path)
@@ -452,7 +468,7 @@ func (s *server) spawnSession(w http.ResponseWriter, path, failurePrefix string)
 
 // createProject makes <newProjectsRoot>/<name> and spawns a session in it. An existing folder is an error, not
 // reused. If the spawn fails the folder is kept, and the error says so.
-func (s *server) createProject(w http.ResponseWriter, name string) {
+func (s *server) createProject(w http.ResponseWriter, name, agent string) {
 	directory := filepath.Join(newProjectsRoot(), name)
 	if _, err := os.Stat(directory); err == nil {
 		text(w, http.StatusConflict, directory+" already exists")
@@ -464,7 +480,7 @@ func (s *server) createProject(w http.ResponseWriter, name string) {
 		return
 	}
 	logEvent("web created project path=" + directory)
-	s.spawnSession(w, directory, fmt.Sprintf("Created %s, but ", directory))
+	s.spawnSession(w, directory, agent, fmt.Sprintf("Created %s, but ", directory))
 }
 
 func (s *server) stopSession(w http.ResponseWriter, id string) {

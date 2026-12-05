@@ -39,6 +39,12 @@ func runClaude(args []string, directory string) commandResult {
 	return runProcess("/bin/zsh", append([]string{"-ilc", `claude "$@"`, "zsh"}, args...), directory)
 }
 
+// runOpenCode runs the opencode2 CLI (OpenCode 2's binary, next to the user's v1 `opencode` function) the same
+// way as runClaude.
+func runOpenCode(args []string, directory string) commandResult {
+	return runProcess("/bin/zsh", append([]string{"-ilc", `opencode2 "$@"`, "zsh"}, args...), directory)
+}
+
 // hostName is the name shown in Sharing settings, like "Stephan's MacBook".
 func hostName() string {
 	if result := runProcess("/usr/sbin/scutil", []string{"--get", "ComputerName"}, ""); result.status == 0 {

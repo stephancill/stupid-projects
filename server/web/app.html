@@ -27,6 +27,12 @@
 <h1>stupid projects</h1>
 <div id="passkey-banner" class="banner" hidden></div>
 <input id="filter" type="search" placeholder="Filter projects" autocomplete="off">
+<p class="actions"><label for="agent">Start sessions with</label>
+  <select id="agent">
+    <option value="claude">Claude Code</option>
+    <option value="opencode">OpenCode</option>
+  </select>
+</p>
 <h3>New project</h3>
 <form id="new-project">
   <input id="new-project-name" placeholder="Folder name" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
@@ -43,6 +49,7 @@
 <p class="actions"><button id="add-passkey" hidden>Add passkey</button><button id="logout">Log out</button></p>
 <script>
 const connectionsKey = "stupid-projects:connections";
+const agentKey = "stupid-projects:agent";
 const pending = new Set();
 
 const el = (tag, props = {}, ...children) => {
@@ -162,7 +169,7 @@ const handleConnectRequest = async () => {
   history.replaceState(null, "", location.pathname);
   if (!isAllowedConnectOrigin(origin)) return alert(`Refusing to connect ${origin}: only pages on this tailnet or localhost can connect.`);
   if (!window.opener) return alert("This connection request has no page to answer. Use Add connection on the other computer again.");
-  if (!confirm(`Let ${origin} use stupid projects on ${location.host}? It will be able to start and stop Claude sessions here.`)) return window.close();
+  if (!confirm(`Let ${origin} use stupid projects on ${location.host}? It will be able to start and stop sessions here.`)) return window.close();
   try {
     const { token } = await request(instances[0], "/api/token", {});
     window.opener.postMessage({ stupidProjectsToken: token }, origin);
@@ -374,7 +381,7 @@ const renderProjects = (instance, query) => {
       el("button", {
         textContent: pending.has(key) ? "Starting…" : "New session",
         disabled: pending.has(key) || instance.status !== "live",
-        onclick: () => post({ instance, path: "/api/sessions", body: { path: project.path }, key }),
+        onclick: () => startSession({ instance, path: "/api/sessions", body: { path: project.path }, key }),
       }));
   });
 };
@@ -422,6 +429,20 @@ const renderActions = (instance) => {
   return el("div", { className: "actions" }, login, wake, remove);
 };
 
+// Starts a session with the chosen agent. OpenCode answers with a link to the session in its web app, opened in a
+// tab claimed during the click, since browsers block popups opened after an await.
+const startSession = async ({ instance, path, body, key }) => {
+  const agent = document.getElementById("agent").value;
+  const tab = agent === "opencode" ? window.open("", "_blank") : null;
+  if (tab) tab.opener = null;
+  const result = await post({ instance, path, body: { ...body, agent }, key });
+  if (agent !== "opencode") return result;
+  if (!result?.url) tab?.close();
+  else if (tab) tab.location = result.url;
+  else if (!window.open(result.url, "_blank", "noopener")) alert(`Open the OpenCode session at ${result.url}`);
+  return result;
+};
+
 const render = () => {
   const query = document.getElementById("filter").value.trim().toLowerCase();
   document.getElementById("instances").replaceChildren(...instances.map((instance) => el("section", {},
@@ -459,6 +480,9 @@ const addConnection = async (key, base) => {
 };
 
 document.getElementById("filter").addEventListener("input", render);
+const agentSelect = document.getElementById("agent");
+agentSelect.value = localStorage.getItem(agentKey) === "opencode" ? "opencode" : "claude";
+agentSelect.addEventListener("change", () => localStorage.setItem(agentKey, agentSelect.value));
 document.getElementById("add-passkey").addEventListener("click", registerPasskey);
 document.getElementById("add-connection").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -483,10 +507,7 @@ document.getElementById("new-project").addEventListener("submit", async (event) 
   submit.disabled = true;
   submit.textContent = "Creating…";
   try {
-    await request(instance, "/api/projects", { name: input.value.trim() });
-    input.value = "";
-  } catch (error) {
-    alert(error.message);
+    if (await startSession({ instance, path: "/api/projects", body: { name: input.value.trim() }, key: `${instance.id}:new-project` })) input.value = "";
   } finally {
     submit.disabled = false;
     submit.textContent = "Create and start session";
