@@ -343,18 +343,21 @@ const renderSessions = (instance) => {
   const sessions = [...(instance.state?.sessions ?? [])].sort((a, b) => b.startedAt - a.startedAt);
   if (sessions.length === 0) return [el("li", { className: "meta", textContent: "No active sessions" })];
   return sessions.map((session) => {
-    const status = [session.kind, session.status, session.state, relativeTime(session.startedAt)].filter(Boolean).join(" · ");
+    const isOpenCode = session.kind === "opencode";
+    const status = [isOpenCode ? "OpenCode" : session.kind, session.status, session.state, relativeTime(session.startedAt)].filter(Boolean).join(" · ");
     const link = session.remoteURL
       ? el("a", { href: session.remoteURL, target: "_blank", rel: "noopener", textContent: "Open" })
       : session.kind === "background"
         ? el("span", { className: "meta", textContent: Date.now() - session.startedAt < 120000 ? "Connecting…" : "No Remote Control link" })
         : null;
     const key = `${instance.id}:stop:${session.id}`;
-    const stop = session.kind === "background" && session.id
+    // Claude background sessions stop; a running OpenCode session has its current turn interrupted.
+    const stop = session.id && (session.kind === "background" || (isOpenCode && session.status === "running"))
       ? el("button", {
-          textContent: pending.has(key) ? "Stopping…" : "Stop",
+          textContent: pending.has(key) ? (isOpenCode ? "Interrupting…" : "Stopping…") : (isOpenCode ? "Interrupt" : "Stop"),
           disabled: pending.has(key) || instance.status !== "live",
-          onclick: () => confirm(`Stop ${session.name}?`) && post({ instance, path: "/api/sessions/stop", body: { id: session.id }, key }),
+          onclick: () => confirm(`${isOpenCode ? "Interrupt" : "Stop"} ${session.name}?`) &&
+            post({ instance, path: "/api/sessions/stop", body: { id: session.id, agent: isOpenCode ? "opencode" : "claude" }, key }),
         })
       : null;
     return el("li", {},
@@ -451,6 +454,7 @@ const render = () => {
     el("h2", { textContent: label(instance) }),
     el("div", { className: "meta", textContent: statusText(instance) }),
     instance.state?.error && el("p", { className: "error", textContent: instance.state.error }),
+    instance.state?.openCodeError && el("p", { className: "error", textContent: instance.state.openCodeError }),
     renderActions(instance),
     instance.state && el("h3", { textContent: "Sessions" }),
     instance.state && el("ul", {}, ...renderSessions(instance)),

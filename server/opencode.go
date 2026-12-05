@@ -10,22 +10,45 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
-// openCodeSession creates an empty session in OpenCode 2's background service (`opencode2 api` starts it when it
-// is stopped) and returns a link that opens it in OpenCode's web app over Tailscale. The link carries a fresh
-// pairing token as `auth_token`, which the web app stores as that server's password and strips from the URL, so
-// it works in a browser that never paired with this computer.
-func openCodeSession(directory, title string) (string, string, error) {
+// openCodeConnection is how this server reaches OpenCode 2's background service: its loopback URL for API calls,
+// its Tailscale URL for links, and a session token from a redeemed pairing code (valid 30 days), which the service
+// accepts as the Basic auth password for user `opencode`.
+type openCodeConnection struct {
+	local, tailnet, token string
+}
+
+var (
+	openCodeMu     sync.Mutex
+	openCodeCached *openCodeConnection
+)
+
+// openCode returns the cached connection, or makes one. With start false it doesn't start a stopped service
+// (`opencode2 api` would), and returns nil instead.
+func openCode(start bool) (*openCodeConnection, error) {
+	openCodeMu.Lock()
+	defer openCodeMu.Unlock()
+	if openCodeCached != nil {
+		return openCodeCached, nil
+	}
+	if !start {
+		status := runOpenCode([]string{"service", "status"}, "")
+		if status.status != 0 || !strings.HasPrefix(strings.TrimSpace(status.output), "http") {
+			return nil, nil
+		}
+	}
 	var info struct {
 		URLs []string `json:"urls"`
 	}
 	if err := runOpenCodeJSON([]string{"api", "server.info"}, &info); err != nil {
-		return "", "", err
+		return nil, err
 	}
-	var local, tailnet string
+	connection := &openCodeConnection{}
 	for _, raw := range info.URLs {
 		parsed, err := url.Parse(raw)
 		if err != nil {
@@ -35,56 +58,167 @@ func openCodeSession(directory, title string) (string, string, error) {
 		if ip == nil {
 			continue
 		}
-		if ip.IsLoopback() && local == "" {
-			local = strings.TrimSuffix(raw, "/")
-		} else if !ip.IsLoopback() && isAllowedPeer(ip) && tailnet == "" {
-			tailnet = strings.TrimSuffix(raw, "/")
+		if ip.IsLoopback() && connection.local == "" {
+			connection.local = strings.TrimSuffix(raw, "/")
+		} else if !ip.IsLoopback() && isAllowedPeer(ip) && connection.tailnet == "" {
+			connection.tailnet = strings.TrimSuffix(raw, "/")
 		}
 	}
-	if tailnet == "" {
-		return "", "", fmt.Errorf("OpenCode's background server has no Tailscale address (it lists %v). Run: opencode2 service set hostname 0.0.0.0 && opencode2 service restart", info.URLs)
+	if connection.tailnet == "" {
+		return nil, fmt.Errorf("OpenCode's background server has no Tailscale address (it lists %v). Run: opencode2 service set hostname 0.0.0.0 && opencode2 service restart", info.URLs)
 	}
-	if local == "" {
-		local = tailnet
+	if connection.local == "" {
+		connection.local = connection.tailnet
 	}
-
 	var pair struct {
 		Code string `json:"code"`
 	}
 	if err := runOpenCodeJSON([]string{"api", "server.pair"}, &pair); err != nil {
-		return "", "", err
+		return nil, err
 	}
 	if pair.Code == "" {
-		return "", "", errors.New("opencode2 api server.pair returned no code")
+		return nil, errors.New("opencode2 api server.pair returned no code")
 	}
 	var redeemed struct {
 		Token string `json:"token"`
 	}
-	if err := openCodeRequest(http.MethodGet, local+"/auth/connect/"+url.PathEscape(pair.Code), "", nil, &redeemed); err != nil {
-		return "", "", fmt.Errorf("redeeming an OpenCode pairing code failed: %w", err)
+	if err := openCodeRequest(http.MethodGet, connection.local+"/auth/connect/"+url.PathEscape(pair.Code), "", nil, &redeemed); err != nil {
+		return nil, fmt.Errorf("redeeming an OpenCode pairing code failed: %w", err)
 	}
 	if redeemed.Token == "" {
-		return "", "", errors.New("OpenCode's pairing code redeemed to an empty token")
+		return nil, errors.New("OpenCode's pairing code redeemed to an empty token")
 	}
+	connection.token = redeemed.Token
+	openCodeCached = connection
+	return connection, nil
+}
 
+func forgetOpenCode(connection *openCodeConnection) {
+	openCodeMu.Lock()
+	if openCodeCached == connection {
+		openCodeCached = nil
+	}
+	openCodeMu.Unlock()
+}
+
+// openCodeCall makes an API call to the service, reconnecting once if the cached connection fails (the service
+// restarted on another port, or the token expired): on a connection error or a 401. With start false a stopped service is answered with
+// errOpenCodeStopped.
+func openCodeCall(start bool, method, path string, body, value any) (*openCodeConnection, error) {
+	for attempt := 0; ; attempt++ {
+		connection, err := openCode(start)
+		if err != nil {
+			return nil, err
+		}
+		if connection == nil {
+			return nil, errOpenCodeStopped
+		}
+		err = openCodeRequest(method, connection.local+path, connection.token, body, value)
+		var failed *openCodeStatusError
+		if err == nil || (errors.As(err, &failed) && failed.status != http.StatusUnauthorized) {
+			return connection, err
+		}
+		forgetOpenCode(connection)
+		if attempt > 0 {
+			return nil, err
+		}
+	}
+}
+
+var errOpenCodeStopped = errors.New("OpenCode's background server is not running")
+
+// link opens a session in OpenCode's web app: its session route, which keys the server it is served from by its
+// origin (base64url), plus `auth_token`, which the web app stores as that server's password and removes from the
+// address bar, so the link works in a browser that never paired with the service.
+func (c *openCodeConnection) link(sessionID string) string {
+	serverKey := base64.RawURLEncoding.EncodeToString([]byte(c.tailnet))
+	authToken := base64.StdEncoding.EncodeToString([]byte("opencode:" + c.token))
+	return fmt.Sprintf("%s/server/%s/session/%s?auth_token=%s", c.tailnet, serverKey, url.PathEscape(sessionID), url.QueryEscape(authToken))
+}
+
+// openCodeSession creates an empty session in the service (starting it if needed) and returns its id and link.
+func openCodeSession(directory, title string) (string, string, error) {
 	var created struct {
 		Data struct {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
 	body := map[string]any{"title": title, "location": map[string]any{"directory": directory}}
-	if err := openCodeRequest(http.MethodPost, local+"/api/session", redeemed.Token, body, &created); err != nil {
+	connection, err := openCodeCall(true, http.MethodPost, "/api/session", body, &created)
+	if err != nil {
 		return "", "", fmt.Errorf("creating the OpenCode session failed: %w", err)
 	}
 	if created.Data.ID == "" {
 		return "", "", errors.New("OpenCode created a session without an id")
 	}
+	return created.Data.ID, connection.link(created.Data.ID), nil
+}
 
-	// The web app keys the server it is served from by its origin, base64url-encoded, in session routes.
-	serverKey := base64.RawURLEncoding.EncodeToString([]byte(tailnet))
-	authToken := base64.StdEncoding.EncodeToString([]byte("opencode:" + redeemed.Token))
-	link := fmt.Sprintf("%s/server/%s/session/%s?auth_token=%s", tailnet, serverKey, url.PathEscape(created.Data.ID), url.QueryEscape(authToken))
-	return created.Data.ID, link, nil
+// openCodeSessionWindow: sessions last updated longer ago than this are left out unless they are running.
+const openCodeSessionWindow = 24 * time.Hour
+
+// openCodeSessions lists the service's top-level, unarchived sessions that are running or were updated in the
+// last day, shaped like `claude agents --json` rows with kind "opencode". A stopped service has none. Only the
+// newest 50 are checked.
+func openCodeSessions() ([]map[string]any, error) {
+	var list struct {
+		Data []struct {
+			ID       string `json:"id"`
+			Title    string `json:"title"`
+			ParentID string `json:"parentID"`
+			Archived any    `json:"archived"`
+			Time     struct {
+				Created float64 `json:"created"`
+				Updated float64 `json:"updated"`
+			} `json:"time"`
+			Location struct {
+				Directory string `json:"directory"`
+			} `json:"location"`
+		} `json:"data"`
+	}
+	connection, err := openCodeCall(false, http.MethodGet, "/api/session?limit=50&order=desc", nil, &list)
+	if errors.Is(err, errOpenCodeStopped) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var active struct {
+		Data map[string]any `json:"data"`
+	}
+	if _, err := openCodeCall(false, http.MethodGet, "/api/session/active", nil, &active); err != nil {
+		return nil, err
+	}
+	cutoff := float64(time.Now().Add(-openCodeSessionWindow).UnixMilli())
+	sessions := []map[string]any{}
+	for _, s := range list.Data {
+		_, running := active.Data[s.ID]
+		if s.ParentID != "" || (s.Archived != nil && s.Archived != false) || (!running && s.Time.Updated < cutoff) {
+			continue
+		}
+		status := "idle"
+		if running {
+			status = "running"
+		}
+		// OpenCode stores `C:/...` on Windows; Clean turns it into `C:\...` like project paths.
+		sessions = append(sessions, map[string]any{
+			"id":        s.ID,
+			"kind":      "opencode",
+			"name":      s.Title,
+			"cwd":       filepath.Clean(s.Location.Directory),
+			"startedAt": s.Time.Created,
+			"status":    status,
+			"remoteURL": connection.link(s.ID),
+		})
+	}
+	return sessions, nil
+}
+
+// stopOpenCodeSession interrupts a running session's current turn. The session itself stays.
+func stopOpenCodeSession(id string) error {
+	var ignored any
+	_, err := openCodeCall(false, http.MethodPost, "/api/session/"+url.PathEscape(id)+"/interrupt", map[string]any{}, &ignored)
+	return err
 }
 
 func runOpenCodeJSON(args []string, value any) error {
@@ -122,9 +256,19 @@ func openCodeRequest(method, target, password string, body any, value any) error
 		return err
 	}
 	defer response.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	data, _ := io.ReadAll(io.LimitReader(response.Body, 4<<20))
 	if response.StatusCode/100 != 2 {
-		return fmt.Errorf("%s %s: %d %s", method, target, response.StatusCode, strings.TrimSpace(string(data)))
+		return &openCodeStatusError{response.StatusCode, fmt.Sprintf("%s %s: %d %s", method, target, response.StatusCode, strings.TrimSpace(string(data)))}
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
 	}
 	return json.Unmarshal(data, value)
 }
+
+type openCodeStatusError struct {
+	status  int
+	message string
+}
+
+func (e *openCodeStatusError) Error() string { return e.message }

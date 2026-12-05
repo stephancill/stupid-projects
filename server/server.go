@@ -310,13 +310,16 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 		s.createProject(w, *request.Name, request.Agent)
 	case "POST /api/sessions/stop":
 		var request struct {
-			ID string `json:"id"`
+			ID    string `json:"id"`
+			Agent string `json:"agent"`
 		}
-		if json.Unmarshal(body, &request) != nil || !sessionIDPattern.MatchString(request.ID) {
-			text(w, http.StatusBadRequest, `Expected {"id": string}`)
+		if json.Unmarshal(body, &request) != nil || !isValidAgent(request.Agent) ||
+			(request.Agent == "opencode" && !openCodeSessionIDPattern.MatchString(request.ID)) ||
+			(request.Agent != "opencode" && !sessionIDPattern.MatchString(request.ID)) {
+			text(w, http.StatusBadRequest, `Expected {"id": string, "agent"?: "claude" | "opencode"}`)
 			return
 		}
-		s.stopSession(w, request.ID)
+		s.stopSession(w, request.ID, request.Agent)
 	case "POST /api/wake":
 		var request struct {
 			MAC string `json:"mac"`
@@ -341,7 +344,10 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9]+$`)
+var (
+	sessionIDPattern         = regexp.MustCompile(`^[A-Za-z0-9]+$`)
+	openCodeSessionIDPattern = regexp.MustCompile(`^ses_[A-Za-z0-9]+$`)
+)
 
 func (s *server) isAuthenticated(r *http.Request, crossOrigin bool) bool {
 	if authorization := r.Header.Get("Authorization"); authorization != "" {
@@ -483,7 +489,18 @@ func (s *server) createProject(w http.ResponseWriter, name, agent string) {
 	s.spawnSession(w, directory, agent, fmt.Sprintf("Created %s, but ", directory))
 }
 
-func (s *server) stopSession(w http.ResponseWriter, id string) {
+func (s *server) stopSession(w http.ResponseWriter, id, agent string) {
+	if agent == "opencode" {
+		err := stopOpenCodeSession(id)
+		logEvent(fmt.Sprintf("web stop opencode id=%s error=%v", id, err))
+		if err != nil {
+			text(w, http.StatusInternalServerError, "Stopping the OpenCode session failed: "+err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": id})
+		go s.refresh()
+		return
+	}
 	result := runClaude([]string{"stop", id}, "")
 	logEvent(fmt.Sprintf("web stop id=%s status=%d output=%s error=%s", id, result.status, result.output, result.errorOutput))
 	if result.status != 0 {
@@ -608,10 +625,25 @@ func (s *server) loadState() []byte {
 				}
 			}
 		}
-		state["sessions"] = sessions
 	}
+	// OpenCode sessions follow Claude's, and count for keeping awake only while running.
+	activeCount := len(sessions)
+	openCode, err := openCodeSessions()
+	if err != nil {
+		state["openCodeError"] = "OpenCode: " + err.Error()
+	}
+	for _, session := range openCode {
+		sessions = append(sessions, session)
+		if session["status"] == "running" {
+			activeCount++
+		}
+	}
+	if sessions == nil {
+		sessions = []map[string]any{}
+	}
+	state["sessions"] = sessions
 	s.mu.Lock()
-	s.sessionCount = len(sessions)
+	s.sessionCount = activeCount
 	s.mu.Unlock()
 	data, _ := json.Marshal(state)
 	return data
