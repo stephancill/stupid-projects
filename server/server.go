@@ -600,7 +600,8 @@ func (s *server) loadState() []byte {
 				if number, ok := session["startedAt"].(json.Number); ok {
 					startedAt, _ = number.Float64()
 				}
-				if remote := s.remoteURL(id, startedAt); remote != "" {
+				sessionID, _ := session["sessionId"].(string)
+				if remote := s.remoteURL(id, sessionID, startedAt); remote != "" {
 					session["remoteURL"] = remote
 				} else {
 					session["remoteURL"] = nil
@@ -618,10 +619,11 @@ func (s *server) loadState() []byte {
 
 var remoteURLPattern = regexp.MustCompile(`https://claude\.ai/code/session_[A-Za-z0-9]+`)
 
-// remoteURL finds a background session's claude.ai Remote Control URL in `claude logs`. Found URLs are cached
-// for good, since `claude logs` only keeps recent output. Misses are rechecked every refresh while a session is
-// new (2 minutes) and still connecting, then every 30 seconds.
-func (s *server) remoteURL(id string, startedAtMillis float64) string {
+// remoteURL finds a background session's claude.ai Remote Control URL in `claude logs`, else in its transcript
+// (`claude logs` only keeps recent output, and fails when the daemon's socket is gone). Found URLs are cached for
+// good. Misses are rechecked every refresh while a session is new (2 minutes) and still connecting, then every
+// 30 seconds.
+func (s *server) remoteURL(id, sessionID string, startedAtMillis float64) string {
 	s.remoteURLsMu.Lock()
 	cached, found := s.remoteURLs[id]
 	s.remoteURLsMu.Unlock()
@@ -636,6 +638,8 @@ func (s *server) remoteURL(id string, startedAtMillis float64) string {
 	remote := ""
 	if len(matches) > 0 {
 		remote = matches[len(matches)-1]
+	} else {
+		remote = transcriptRemoteURL(sessionID)
 	}
 	s.remoteURLsMu.Lock()
 	s.remoteURLs[id] = remoteURLLookup{remote, time.Now()}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"os"
@@ -239,4 +240,50 @@ func openCodeProject(directory, name string, updatedMillis int64, hasTime bool) 
 		p.LastOpenedAt = time.UnixMilli(updatedMillis)
 	}
 	return p, true
+}
+
+var transcriptIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// transcriptRemoteURL is the last Remote Control URL in a session's transcript,
+// `~/.claude/projects/<any folder>/<sessionId>.jsonl`. Claude Code records it as a `system` `bridge_status` entry,
+// or, in a forked session, as a `remote_session_change` attachment. Only lines naming one of them are parsed.
+func transcriptRemoteURL(sessionID string) string {
+	if !transcriptIDPattern.MatchString(sessionID) {
+		return ""
+	}
+	home, _ := os.UserHomeDir()
+	paths, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", sessionID+".jsonl"))
+	remote := ""
+	for _, path := range paths {
+		file, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		reader := bufio.NewReaderSize(file, 1<<20)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if bytes.Contains(line, []byte(`"bridge_status"`)) || bytes.Contains(line, []byte(`"remote_session_change"`)) {
+				var entry struct {
+					Subtype    string `json:"subtype"`
+					URL        string `json:"url"`
+					Attachment struct {
+						Type string `json:"type"`
+						URL  string `json:"url"`
+					} `json:"attachment"`
+				}
+				if json.Unmarshal(line, &entry) == nil {
+					if entry.Subtype == "bridge_status" && remoteURLPattern.MatchString(entry.URL) {
+						remote = entry.URL
+					} else if entry.Attachment.Type == "remote_session_change" && remoteURLPattern.MatchString(entry.Attachment.URL) {
+						remote = entry.Attachment.URL
+					}
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		file.Close()
+	}
+	return remote
 }

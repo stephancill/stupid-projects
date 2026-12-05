@@ -346,7 +346,9 @@ const renderSessions = (instance) => {
     const status = [session.kind, session.status, session.state, relativeTime(session.startedAt)].filter(Boolean).join(" · ");
     const link = session.remoteURL
       ? el("a", { href: session.remoteURL, target: "_blank", rel: "noopener", textContent: "Open" })
-      : session.kind === "background" ? el("span", { className: "meta", textContent: "Connecting…" }) : null;
+      : session.kind === "background"
+        ? el("span", { className: "meta", textContent: Date.now() - session.startedAt < 120000 ? "Connecting…" : "No Remote Control link" })
+        : null;
     const key = `${instance.id}:stop:${session.id}`;
     const stop = session.kind === "background" && session.id
       ? el("button", {
