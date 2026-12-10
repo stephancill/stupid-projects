@@ -42,6 +42,7 @@ type server struct {
 	sessionToken string // HMAC of a fixed label keyed by the password: survives restarts, changes with the password
 	passkeys     *passkeyStore
 	hermes       *hermesChats
+	claude       *claudeChats
 	chats        map[string]chatAdapter // by agent
 
 	mu           sync.Mutex
@@ -65,9 +66,11 @@ func newServer(password string) *server {
 	mac := hmac.New(sha256.New, []byte(password))
 	mac.Write([]byte("stupid-projects-session"))
 	hermes := newHermesChats(hermesEndpoint)
+	claude := newClaudeChats()
 	return &server{
 		hermes:       hermes,
-		chats:        map[string]chatAdapter{"hermes": hermes},
+		claude:       claude,
+		chats:        map[string]chatAdapter{"hermes": hermes, "claude": claude},
 		password:     password,
 		sessionToken: hex.EncodeToString(mac.Sum(nil)),
 		passkeys:     newPasskeyStore(),
@@ -483,22 +486,10 @@ type sessionStart struct {
 // `claude --bg --remote-control <name>`, under Claude Code's own background service, so it outlives this app.
 // OpenCode: a session in opencode2's background service, answered with a link to it in OpenCode's web app.
 func (s *server) spawnSession(w http.ResponseWriter, start sessionStart, failurePrefix string) {
-	path, agent := start.path, start.agent
-	var name string
-	if path == "" {
-		path = scratchFolder()
-		name = filepath.Base(path)
-		// Mkdir (not MkdirAll), so a missing parent is an error rather than created.
-		if err := os.Mkdir(path, 0o755); err != nil && !os.IsExist(err) {
-			text(w, http.StatusInternalServerError, fmt.Sprintf("Failed to create %s: %v", path, err))
-			return
-		}
-	} else if p, found := findProject(path); found {
-		name, path = p.displayName(), p.Path
-	} else if isNewProjectFolder(path) {
-		name = filepath.Base(filepath.Clean(path))
-	} else {
-		text(w, http.StatusNotFound, "Unknown project "+path)
+	agent := start.agent
+	path, name, err := projectFolder(start.path)
+	if err != nil {
+		chatFailure(w, err)
 		return
 	}
 	message := strings.TrimSpace(start.message)
@@ -536,20 +527,60 @@ func (s *server) spawnSession(w http.ResponseWriter, start sessionStart, failure
 	go s.refresh()
 }
 
-// createProject makes <newProjectsRoot>/<name> and spawns a session in it. An existing folder is an error
-// unless it's empty. If the spawn fails the folder is kept, and the error says so, so trying again uses it.
-func (s *server) createProject(w http.ResponseWriter, name string, start sessionStart) {
+// projectFolder is a known project, a folder directly inside newProjectsRoot, or the scratch folder for an empty
+// path; with its name.
+func projectFolder(path string) (string, string, error) {
+	if path == "" {
+		path = scratchFolder()
+		// Mkdir (not MkdirAll), so a missing parent is an error rather than created.
+		if err := os.Mkdir(path, 0o755); err != nil && !os.IsExist(err) {
+			return "", "", &requestError{http.StatusInternalServerError, fmt.Sprintf("Failed to create %s: %v", path, err)}
+		}
+		return path, filepath.Base(path), nil
+	}
+	if p, found := findProject(path); found {
+		return p.Path, p.displayName(), nil
+	}
+	if isNewProjectFolder(path) {
+		return path, filepath.Base(filepath.Clean(path)), nil
+	}
+	return "", "", &requestError{http.StatusNotFound, "Unknown project " + path}
+}
+
+// makeProjectFolder makes <newProjectsRoot>/<name>. An existing folder is an error unless it's empty.
+func makeProjectFolder(name string) (string, error) {
+	if !isValidProjectName(name) {
+		return "", &requestError{http.StatusBadRequest, projectNameRule}
+	}
 	directory := filepath.Join(newProjectsRoot(), name)
 	if entries, err := os.ReadDir(directory); !os.IsNotExist(err) && (err != nil || len(entries) > 0) {
-		text(w, http.StatusConflict, directory+" already exists")
-		return
+		return "", &requestError{http.StatusConflict, directory + " already exists"}
 	}
 	// Mkdir (not MkdirAll), so a missing projects folder is an error rather than created.
 	if err := os.Mkdir(directory, 0o755); err != nil && !os.IsExist(err) {
-		text(w, http.StatusInternalServerError, fmt.Sprintf("Failed to create %s: %v", directory, err))
-		return
+		return "", &requestError{http.StatusInternalServerError, fmt.Sprintf("Failed to create %s: %v", directory, err)}
 	}
 	logEvent("web created project path=" + directory)
+	return directory, nil
+}
+
+// sessionFolder is where a new session works: a new project's folder, or projectFolder's.
+func sessionFolder(path, name string) (string, error) {
+	if name != "" {
+		return makeProjectFolder(name)
+	}
+	folder, _, err := projectFolder(path)
+	return folder, err
+}
+
+// createProject makes <newProjectsRoot>/<name> and spawns a session in it. An existing folder is an error
+// unless it's empty. If the spawn fails the folder is kept, and the error says so, so trying again uses it.
+func (s *server) createProject(w http.ResponseWriter, name string, start sessionStart) {
+	directory, err := makeProjectFolder(name)
+	if err != nil {
+		chatFailure(w, err)
+		return
+	}
 	start.path = directory
 	s.spawnSession(w, start, fmt.Sprintf("Created %s, but ", directory))
 }
@@ -706,7 +737,7 @@ func (s *server) loadState() []byte {
 		}
 	}
 	// OpenCode sessions follow Claude's, and count for keeping awake only while running.
-	activeCount := len(sessions)
+	activeCount := len(sessions) + s.claude.running()
 	openCode, err := openCodeSessions()
 	if err != nil {
 		state["openCodeError"] = "OpenCode: " + err.Error()

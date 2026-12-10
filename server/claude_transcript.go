@@ -1,0 +1,266 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Claude Code's transcripts are JSON lines, only ever added to, so a line's place in the file orders its rows.
+
+type claudeBlock struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
+	ToolUseID string          `json:"tool_use_id"`
+	Content   json.RawMessage `json:"content"`
+	IsError   bool            `json:"is_error"`
+}
+
+// claudeBlocks is a message's content, which is a string when it's only text.
+func claudeBlocks(content json.RawMessage) []claudeBlock {
+	var plain string
+	if json.Unmarshal(content, &plain) == nil {
+		return []claudeBlock{{Type: "text", Text: plain}}
+	}
+	var blocks []claudeBlock
+	_ = json.Unmarshal(content, &blocks)
+	return blocks
+}
+
+type claudeLine struct {
+	Type        string `json:"type"`
+	Subtype     string `json:"subtype"`
+	Timestamp   string `json:"timestamp"`
+	IsMeta      bool   `json:"isMeta"`
+	IsSidechain bool   `json:"isSidechain"`
+	IsSummary   bool   `json:"isCompactSummary"`
+	IsAPIError  bool   `json:"isApiErrorMessage"`
+	Message     struct {
+		Model   string          `json:"model"`
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+const (
+	claudePageRows  = 40
+	claudeReadChunk = 512 << 10
+	claudeReadLimit = 32 << 20
+)
+
+// claudeTranscriptPage is the rows before the cursor (or before end, where it isn't negative), and the cursor of the
+// page before them.
+func claudeTranscriptPage(path, cursor string, end int64) ([]chatEntry, string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	if end < 0 || end > info.Size() {
+		end = info.Size()
+	}
+	if cursor != "" {
+		before, err := strconv.ParseInt(cursor, 10, 64)
+		if err != nil || before < 0 || before > info.Size() {
+			return nil, "", &requestError{http.StatusBadRequest, "Invalid cursor"}
+		}
+		end = min(end, before)
+	}
+	var data []byte
+	start := end
+	for {
+		size := min(int64(claudeReadChunk), start)
+		chunk := make([]byte, size)
+		if _, err := file.ReadAt(chunk, start-size); err != nil && size > 0 {
+			return nil, "", err
+		}
+		start -= size
+		data = append(chunk, data...)
+		first := 0
+		if start > 0 {
+			// The first line may have been cut.
+			first = bytes.IndexByte(data, '\n') + 1
+			if first == 0 && len(data) < claudeReadLimit {
+				continue
+			}
+		}
+		entries := claudeEntries(data[first:], start+int64(first))
+		if start == 0 {
+			return entries, "", nil
+		}
+		if len(entries) >= claudePageRows || len(data) >= claudeReadLimit {
+			return entries, strconv.FormatInt(start+int64(first), 10), nil
+		}
+	}
+}
+
+// claudeTags are messages Claude Code writes itself as the user's.
+var claudeTags = regexp.MustCompile(`^<(command-|local-command|task-notification|system-reminder|bash-|teammate-message|cross-session|user-memory|ide_)`)
+
+// claudeAdded is what Claude Code adds inside the user's own messages.
+var claudeAdded = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>|</?pasted_content[^>]*>`)
+
+// claudeEntries turns transcript lines into rows. Offset is where the data is in the file.
+func claudeEntries(data []byte, offset int64) []chatEntry {
+	type result struct {
+		text   string
+		failed bool
+	}
+	results := map[string]result{}
+	entries := []chatEntry{}
+	places := map[string][2]int{} // each tool call's row and step
+	for len(data) > 0 {
+		line := data
+		next := bytes.IndexByte(data, '\n') + 1
+		if next > 0 {
+			line = data[:next]
+		}
+		at := offset
+		offset += int64(len(line))
+		data = data[len(line):]
+		if !bytes.Contains(line, []byte(`"user"`)) && !bytes.Contains(line, []byte(`"assistant"`)) {
+			continue
+		}
+		var entry claudeLine
+		if json.Unmarshal(line, &entry) != nil || entry.IsSidechain || entry.Type != "user" && entry.Type != "assistant" {
+			continue
+		}
+		// Claude Code fills in a reply where a turn was cut off.
+		if entry.Message.Model == "<synthetic>" && !entry.IsAPIError {
+			continue
+		}
+		written, _ := time.Parse(time.RFC3339, entry.Timestamp)
+		part := int64(0)
+		add := func(kind, text string) *chatEntry {
+			entries = append(entries, chatEntry{ID: fmt.Sprintf("l%d-%d", at, part), Order: at*8 + min(part, 7), Kind: kind, Text: text, At: written.UnixMilli()})
+			part++
+			return &entries[len(entries)-1]
+		}
+		if entry.IsSummary {
+			add("notice", "Earlier messages summarized")
+			continue
+		}
+		var said []string
+		images := 0
+		for _, block := range claudeBlocks(entry.Message.Content) {
+			switch {
+			case block.Type == "tool_result":
+				results[block.ToolUseID] = result{limitRunes(messageText(block.Content), 2000), block.IsError}
+			case entry.Type == "assistant" && block.Type == "text" && strings.TrimSpace(block.Text) != "":
+				kind := "agent"
+				if entry.IsAPIError {
+					kind = "notice"
+				}
+				add(kind, strings.TrimSpace(block.Text))
+			case entry.Type == "assistant" && block.Type == "tool_use":
+				if n := len(entries); n == 0 || entries[n-1].Kind != "steps" {
+					add("steps", "")
+				}
+				row := &entries[len(entries)-1]
+				row.Steps = append(row.Steps, chatStep{Title: claudeToolTitle(block.Name, block.Input), State: "done"})
+				places[block.ID] = [2]int{len(entries) - 1, len(row.Steps) - 1}
+			case entry.Type == "user" && !entry.IsMeta && block.Type == "text":
+				said = append(said, block.Text)
+			case entry.Type == "user" && !entry.IsMeta && block.Type == "image":
+				images++
+			}
+		}
+		if len(said) == 0 && images == 0 {
+			continue
+		}
+		text := strings.TrimSpace(claudeAdded.ReplaceAllString(strings.Join(said, "\n"), ""))
+		if strings.HasPrefix(text, "[Request interrupted by user") {
+			add("notice", "Stopped")
+			continue
+		}
+		if claudeTags.MatchString(text) {
+			continue
+		}
+		text, files := splitUploads(text)
+		if text == "" && len(files) == 0 {
+			if images == 0 {
+				continue
+			}
+			text = "Image"
+		}
+		add("user", text).Files = files
+	}
+	for id, place := range places {
+		if result, found := results[id]; found {
+			step := &entries[place[0]].Steps[place[1]]
+			step.Detail = result.text
+			if result.failed {
+				step.State = "failed"
+			}
+		}
+	}
+	return entries
+}
+
+// claudeToolTitle says what a tool call does.
+func claudeToolTitle(tool string, input json.RawMessage) string {
+	arguments := map[string]any{}
+	_ = json.Unmarshal(input, &arguments)
+	value := func(names ...string) string {
+		for _, name := range names {
+			if text, ok := arguments[name].(string); ok && text != "" {
+				return text
+			}
+		}
+		return ""
+	}
+	file := value("file_path", "notebook_path", "path")
+	if i := strings.LastIndexAny(file, `/\`); i >= 0 && i < len(file)-1 {
+		file = file[i+1:]
+	}
+	verb, subject := "", ""
+	switch tool {
+	case "Bash", "PowerShell":
+		// The description reads better than the command.
+		if description := value("description"); description != "" {
+			return oneLine(description, 100)
+		}
+		verb, subject = "Run", value("command")
+	case "Read":
+		verb, subject = "Read", file
+	case "Write":
+		verb, subject = "Write", file
+	case "Edit", "MultiEdit", "NotebookEdit":
+		verb, subject = "Edit", file
+	case "Glob", "Grep":
+		verb, subject = "Search for", value("pattern")
+	case "WebSearch":
+		verb, subject = "Search the web for", value("query")
+	case "WebFetch":
+		verb, subject = "Read", value("url")
+	case "Task", "Agent":
+		verb, subject = "Delegate:", value("description")
+	case "Skill":
+		verb, subject = "Use skill", value("skill")
+	case "TodoWrite", "TaskCreate", "TaskUpdate":
+		return "Update to-do list"
+	case "AskUserQuestion":
+		return "Ask you"
+	case "ExitPlanMode":
+		return "Plan"
+	default:
+		name := tool
+		if parts := strings.Split(tool, "__"); len(parts) == 3 {
+			name = parts[2]
+		}
+		verb, subject = strings.ReplaceAll(name, "_", " "), value("query", "name", "title", "description")
+	}
+	return oneLine(strings.TrimSpace(verb+" "+subject), 100)
+}

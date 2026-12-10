@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -239,3 +240,21 @@ func goString(pointer uintptr) string {
 // Both are assumed, so that a missing one shows as an error.
 func claudeInstalled() bool   { return true }
 func openCodeInstalled() bool { return true }
+
+// claudeCommand is `claude` to keep running, rather than run to the end as runClaude does.
+func claudeCommand(args []string) (*exec.Cmd, error) {
+	executable, err := claudeExecutable()
+	if err != nil {
+		return nil, err
+	}
+	return exec.Command(executable, args...), nil
+}
+
+// terminateProcess ends another program, such as Claude Code in a terminal.
+func terminateProcess(pid int) error {
+	result := runProcess("taskkill", []string{"/F", "/T", "/PID", strconv.Itoa(pid)}, "")
+	if result.status != 0 {
+		return errors.New(result.failure("taskkill"))
+	}
+	return nil
+}

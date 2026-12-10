@@ -83,7 +83,7 @@ func TestTranscriptDetails(t *testing.T) {
 	} {
 		writeTranscript(t, home, "/code/app", sessionID(1), 0, test.lines...)
 		details := parseTranscript(filepath.Join(home, ".claude", "projects", "-code-app", sessionID(1)+".jsonl"))
-		if details.title != test.title || details.preview != test.preview || details.hidden {
+		if details.title != test.title || details.preview != test.preview || details.script {
 			t.Errorf("%s: got %+v", name, details)
 		}
 	}

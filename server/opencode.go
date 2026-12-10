@@ -264,7 +264,7 @@ func openOpenCodeSession(id string) (string, string, error) {
 	connection, err := openCodeCall(true, http.MethodGet, "/api/session/"+url.PathEscape(id), nil, &found)
 	var failed *openCodeStatusError
 	if errors.As(err, &failed) && failed.status == http.StatusNotFound {
-		return "", "", &resumeError{http.StatusNotFound, "That session no longer exists"}
+		return "", "", &requestError{http.StatusNotFound, "That session no longer exists"}
 	}
 	if err != nil {
 		return "", "", fmt.Errorf("opening the OpenCode session failed: %w", err)

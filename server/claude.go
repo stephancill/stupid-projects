@@ -1,0 +1,809 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// claudeChats runs Claude Code sessions for clients: `claude --print` with streaming JSON in and out, which is how
+// the Agent SDK runs it. A session that isn't running here is read from its transcript.
+type claudeChats struct {
+	chatHub
+	command func(args []string) (*exec.Cmd, error)
+	// agents lists the sessions running on this computer, `claude agents --json`.
+	agents    func() ([]claudeAgent, error)
+	close     func(agent claudeAgent) error
+	idleAfter time.Duration
+
+	sendMu    sync.Mutex
+	processMu sync.Mutex
+	processes map[string]*claudeProcess
+	paths     map[string]string // transcripts, by session
+}
+
+type claudeAgent struct {
+	ID        string `json:"id"`
+	PID       int    `json:"pid"`
+	Kind      string `json:"kind"`
+	SessionID string `json:"sessionId"`
+	Status    string `json:"status"`
+}
+
+// claudeProcess is a running `claude --print` of one session.
+type claudeProcess struct {
+	id      string
+	stdin   io.WriteCloser
+	writeMu sync.Mutex
+	idle    *time.Timer
+	errors  *tailBuffer
+
+	// Guarded by the hub's lock.
+	turn      *chatTurn
+	streaming bool // text is being added to the last agent row
+	stopping  bool
+	requests  []*claudeRequest
+}
+
+// claudeRequest is a tool Claude Code asks to use, or questions it asks.
+type claudeRequest struct {
+	id          string
+	toolUseID   string
+	input       json.RawMessage
+	suggestions []map[string]any
+	shown       chatRequest
+	questions   []claudeQuestion
+	answers     map[string]string
+}
+
+type claudeQuestion struct {
+	Question string `json:"question"`
+	Options  []struct {
+		Label       string `json:"label"`
+		Description string `json:"description"`
+	} `json:"options"`
+}
+
+func newClaudeChats() *claudeChats {
+	c := &claudeChats{
+		chatHub:   newChatHub(),
+		command:   claudeCommand,
+		agents:    listClaudeAgents,
+		idleAfter: 10 * time.Minute,
+		processes: map[string]*claudeProcess{},
+		paths:     map[string]string{},
+	}
+	c.close = closeClaudeAgent
+	return c
+}
+
+func listClaudeAgents() ([]claudeAgent, error) {
+	result := runClaude([]string{"agents", "--json"}, "")
+	var agents []claudeAgent
+	if result.status != 0 || json.Unmarshal([]byte(result.output), &agents) != nil {
+		return nil, fmt.Errorf("%s", result.failure("claude agents --json"))
+	}
+	return agents, nil
+}
+
+func closeClaudeAgent(agent claudeAgent) error {
+	if agent.Kind == "background" {
+		if result := runClaude([]string{"stop", agent.ID}, ""); result.status != 0 {
+			return fmt.Errorf("%s", result.failure("claude stop"))
+		}
+		return nil
+	}
+	return terminateProcess(agent.PID)
+}
+
+// running is how many sessions are working here.
+func (c *claudeChats) running() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := 0
+	for _, turn := range c.turns {
+		if !turn.ended {
+			count++
+		}
+	}
+	return count
+}
+
+// Sessions run here look like scripts' to the history, so it's told which they are.
+
+var ownClaudeChatsMu sync.Mutex
+
+func ownClaudeChatsFile() string { return filepath.Join(dataDirectory(), "claude-chats") }
+
+func isOwnClaudeChat(id string) bool {
+	ownClaudeChatsMu.Lock()
+	defer ownClaudeChatsMu.Unlock()
+	data, err := os.ReadFile(ownClaudeChatsFile())
+	return err == nil && bytes.Contains(data, []byte(id+"\n"))
+}
+
+func rememberClaudeChat(id string) error {
+	if isOwnClaudeChat(id) {
+		return nil
+	}
+	ownClaudeChatsMu.Lock()
+	defer ownClaudeChatsMu.Unlock()
+	if err := os.MkdirAll(dataDirectory(), 0o755); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(ownClaudeChatsFile(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(id + "\n")
+	if closed := file.Close(); err == nil {
+		err = closed
+	}
+	return err
+}
+
+func newUUID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// transcript is a session's file, or empty.
+func (c *claudeChats) transcript(id string) string {
+	if !transcriptIDPattern.MatchString(id) {
+		return ""
+	}
+	c.processMu.Lock()
+	defer c.processMu.Unlock()
+	if path := c.paths[id]; path != "" {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	home, _ := os.UserHomeDir()
+	found, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", id+".jsonl"))
+	path, newest := "", time.Time{}
+	for _, candidate := range found {
+		if info, err := os.Stat(candidate); err == nil && info.ModTime().After(newest) {
+			path, newest = candidate, info.ModTime()
+		}
+	}
+	c.paths[id] = path
+	return path
+}
+
+func (c *claudeChats) transcriptSize(id string) int64 {
+	if path := c.transcript(id); path != "" {
+		if info, err := os.Stat(path); err == nil {
+			return info.Size()
+		}
+	}
+	return 0
+}
+
+func (c *claudeChats) messages(id, cursor string) ([]chatEntry, string, error) {
+	path := c.transcript(id)
+	c.mu.Lock()
+	turn := c.turns[id]
+	end := int64(-1)
+	if turn != nil && !turn.ended {
+		end = turn.after
+	}
+	c.mu.Unlock()
+	if path == "" {
+		if turn != nil {
+			return []chatEntry{}, "", nil
+		}
+		return nil, "", &requestError{http.StatusNotFound, "That chat no longer exists"}
+	}
+	return claudeTranscriptPage(path, cursor, end)
+}
+
+// subscribe also signals when a session's transcript grows, since it may be running somewhere else.
+func (c *claudeChats) subscribe(id string) (<-chan struct{}, func()) {
+	channel, unsubscribe := c.chatHub.subscribe(id)
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		size := c.transcriptSize(id)
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if now := c.transcriptSize(id); now != size {
+					size = now
+					c.notify(id)
+				}
+			}
+		}
+	}()
+	return channel, func() {
+		close(done)
+		unsubscribe()
+	}
+}
+
+func (c *claudeChats) state(id string) chatState {
+	state := c.chatHub.state(id)
+	if state.Status == "idle" {
+		// Changes whenever there is more to read.
+		state.Turn = fmt.Sprintf("read-%d", c.transcriptSize(id))
+	}
+	return state
+}
+
+func (c *claudeChats) send(message chatMessage) (string, chatEntry, error) {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	id := message.id
+	content := claudeContent(message)
+
+	c.processMu.Lock()
+	process := c.processes[id]
+	c.processMu.Unlock()
+	if process == nil {
+		folder := message.folder
+		args := []string{"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+			"--include-partial-messages", "--permission-prompt-tool", "stdio", "--add-dir", uploadsFolder()}
+		if id == "" {
+			id = newUUID()
+			args = append(args, "--session-id", id)
+		} else {
+			path := c.transcript(id)
+			if path == "" {
+				return id, chatEntry{}, &requestError{http.StatusNotFound, "That chat no longer exists"}
+			}
+			folder = claudeFolderOf(path)
+			if info, err := os.Stat(folder); folder == "" || err != nil || !info.IsDir() {
+				return id, chatEntry{}, &requestError{http.StatusConflict, "The folder this chat works in no longer exists."}
+			}
+			if err := c.moveHere(id, message.takeOver); err != nil {
+				return id, chatEntry{}, err
+			}
+			args = append(args, "--resume", id)
+		}
+		var err error
+		if process, err = c.start(id, args, folder); err != nil {
+			return id, chatEntry{}, err
+		}
+	}
+
+	var entry chatEntry
+	c.mu.Lock()
+	c.beginTurn(process)
+	process.streaming = false
+	entry = process.turn.addMessage(message.text, message.files)
+	c.mu.Unlock()
+	c.notify(id)
+	process.idle.Stop()
+	if err := process.write(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": content}, "parent_tool_use_id": nil, "session_id": id}); err != nil {
+		return id, chatEntry{}, &requestError{http.StatusBadGateway, "Claude stopped. Try again."}
+	}
+	return id, entry, nil
+}
+
+// moveHere closes a session that is open somewhere else, since two programs writing to one lose messages.
+func (c *claudeChats) moveHere(id string, takeOver bool) error {
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Second) {
+		agents, err := c.agents()
+		if err != nil {
+			return err
+		}
+		var open *claudeAgent
+		for i := range agents {
+			if agents[i].SessionID == id && agents[i].PID != 0 {
+				open = &agents[i]
+			}
+		}
+		if open == nil {
+			return nil
+		}
+		if open.Status == "busy" && !takeOver {
+			return &requestError{http.StatusPreconditionRequired, "Claude is working on this on " + hostName() + ". Moving it here stops what it's doing."}
+		}
+		if time.Now().After(deadline) {
+			return &requestError{http.StatusConflict, "This chat couldn't be closed on " + hostName() + "."}
+		}
+		takeOver = true
+		logEvent(fmt.Sprintf("claude chat moving id=%s kind=%s pid=%d", id, open.Kind, open.PID))
+		if err := c.close(*open); err != nil {
+			logEvent("claude chat close failed error=" + err.Error())
+		}
+	}
+}
+
+// claudeFolderOf is the folder a transcript's session works in, which Claude Code must be resumed from.
+func claudeFolderOf(transcript string) string {
+	return claudeWorkingDirectory(transcript, filepath.Base(filepath.Dir(transcript)))
+}
+
+// claudeContent is a message as Claude Code takes it: its files by path, and images as images too.
+func claudeContent(message chatMessage) any {
+	said := message.text
+	for _, file := range message.files {
+		if path, found := uploadPath(file.ID); found {
+			said += "\n\n" + uploadNote(file, path)
+		}
+	}
+	said = strings.TrimSpace(said)
+	images := uploadedImages(message.files)
+	if len(images) == 0 {
+		return said
+	}
+	content := []any{map[string]any{"type": "text", "text": said}}
+	for _, image := range images {
+		content = append(content, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": image.kind, "data": base64.StdEncoding.EncodeToString(image.data)}})
+	}
+	return content
+}
+
+// tailBuffer keeps the end of what's written to it.
+type tailBuffer struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data = append(b.data, p...)
+	if len(b.data) > 4096 {
+		b.data = b.data[len(b.data)-4096:]
+	}
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(string(b.data))
+}
+
+func (c *claudeChats) start(id string, args []string, folder string) (*claudeProcess, error) {
+	if err := os.MkdirAll(uploadsFolder(), 0o700); err != nil {
+		return nil, err
+	}
+	command, err := c.command(args)
+	if err != nil {
+		return nil, err
+	}
+	command.Dir = folder
+	// Started from a Claude Code session, such as while developing, it would take itself for part of that one.
+	if command.Env == nil {
+		for _, variable := range os.Environ() {
+			if name, _, _ := strings.Cut(variable, "="); name != "CLAUDECODE" && (!strings.HasPrefix(name, "CLAUDE_") || name == "CLAUDE_CONFIG_DIR") {
+				command.Env = append(command.Env, variable)
+			}
+		}
+	}
+	hideWindow(command)
+	stdin, err := command.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	process := &claudeProcess{id: id, stdin: stdin, errors: &tailBuffer{}}
+	command.Stderr = process.errors
+	if err := command.Start(); err != nil {
+		return nil, &requestError{http.StatusInternalServerError, "Claude Code couldn't be started: " + err.Error()}
+	}
+	if err := rememberClaudeChat(id); err != nil {
+		logEvent("claude chat not remembered error=" + err.Error())
+	}
+	logEvent(fmt.Sprintf("claude chat started id=%s path=%s", id, folder))
+	process.idle = time.AfterFunc(time.Hour, func() { c.closeIdle(process) })
+	process.idle.Stop()
+	c.processMu.Lock()
+	c.processes[id] = process
+	c.processMu.Unlock()
+	_ = process.write(map[string]any{"type": "control_request", "request_id": newUUID(), "request": map[string]any{"subtype": "initialize"}})
+	go func() {
+		c.read(process, stdout)
+		err := command.Wait()
+		c.ended(process, err)
+	}()
+	return process, nil
+}
+
+func (p *claudeProcess) write(message any) error {
+	data, err := json.Marshal(message)
+	if err != nil {
+		return err
+	}
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_, err = p.stdin.Write(append(data, '\n'))
+	return err
+}
+
+// closeIdle ends a session that has had nothing to do, so it can be opened in a terminal.
+func (c *claudeChats) closeIdle(process *claudeProcess) {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	c.mu.Lock()
+	busy := process.turn != nil && !process.turn.ended
+	c.mu.Unlock()
+	if busy {
+		return
+	}
+	c.forget(process)
+	_ = process.stdin.Close()
+}
+
+func (c *claudeChats) forget(process *claudeProcess) {
+	c.processMu.Lock()
+	defer c.processMu.Unlock()
+	if c.processes[process.id] == process {
+		delete(c.processes, process.id)
+	}
+}
+
+func (c *claudeChats) ended(process *claudeProcess, err error) {
+	c.forget(process)
+	process.idle.Stop()
+	logEvent(fmt.Sprintf("claude chat ended id=%s error=%v %s", process.id, err, oneLine(process.errors.String(), 300)))
+	c.mu.Lock()
+	turn := process.turn
+	running := turn != nil && !turn.ended
+	stopping := process.stopping
+	c.mu.Unlock()
+	if !running {
+		return
+	}
+	failure := ""
+	if !stopping {
+		failure = firstNonEmpty(oneLine(process.errors.String(), 300), "Claude stopped unexpectedly.")
+	}
+	c.finish(process.id, turn, failure)
+}
+
+// beginTurn makes sure a turn is running. The hub's lock is held.
+func (c *claudeChats) beginTurn(process *claudeProcess) {
+	if process.turn != nil && !process.turn.ended {
+		return
+	}
+	turnID := newUUID()
+	process.turn = &chatTurn{id: turnID, after: c.transcriptSize(process.id), state: chatState{Status: "running", Turn: turnID}}
+	process.streaming, process.stopping, process.requests = false, false, nil
+	c.turns[process.id] = process.turn
+}
+
+// claudeOutput is a line of Claude Code's output.
+type claudeOutput struct {
+	Type      string  `json:"type"`
+	Subtype   string  `json:"subtype"`
+	Parent    *string `json:"parent_tool_use_id"` // set for a subagent's
+	RequestID string  `json:"request_id"`
+	Request   struct {
+		Subtype     string           `json:"subtype"`
+		Tool        string           `json:"tool_name"`
+		DisplayName string           `json:"display_name"`
+		Title       string           `json:"title"`
+		Description string           `json:"description"`
+		Input       json.RawMessage  `json:"input"`
+		ToolUseID   string           `json:"tool_use_id"`
+		Suggestions []map[string]any `json:"permission_suggestions"`
+	} `json:"request"`
+	Event struct {
+		Type  string `json:"type"`
+		Delta struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"delta"`
+	} `json:"event"`
+	Message struct {
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+	IsError bool     `json:"is_error"`
+	Result  string   `json:"result"`
+	Errors  []string `json:"errors"`
+}
+
+func (c *claudeChats) read(process *claudeProcess, output io.Reader) {
+	reader := bufio.NewReaderSize(output, 256<<10)
+	for {
+		line, err := reader.ReadBytes('\n')
+		var message claudeOutput
+		// A login shell may print something of its own first.
+		if json.Unmarshal(bytes.TrimSpace(line), &message) == nil {
+			c.handle(process, message)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *claudeChats) handle(process *claudeProcess, message claudeOutput) {
+	switch message.Type {
+	case "stream_event":
+		if message.Parent == nil && message.Event.Delta.Type == "text_delta" {
+			c.update(process, func(turn *chatTurn) {
+				if !process.streaming {
+					if strings.TrimSpace(message.Event.Delta.Text) == "" {
+						return
+					}
+					turn.add("agent", "")
+					process.streaming = true
+				}
+				turn.newest("agent").Text += message.Event.Delta.Text
+			})
+		}
+	case "assistant":
+		if message.Parent != nil {
+			return
+		}
+		c.update(process, func(turn *chatTurn) {
+			for _, block := range claudeBlocks(message.Message.Content) {
+				switch block.Type {
+				case "text":
+					if process.streaming {
+						turn.newest("agent").Text = block.Text
+						process.streaming = false
+					} else if strings.TrimSpace(block.Text) != "" {
+						turn.add("agent", block.Text)
+					}
+				case "tool_use":
+					if turn.last("steps") == nil {
+						turn.add("steps", "")
+					}
+					steps := &turn.last("steps").Steps
+					*steps = append(*steps, chatStep{Title: claudeToolTitle(block.Name, block.Input), State: "running", tool: block.ID})
+				}
+			}
+		})
+	case "user":
+		if message.Parent != nil {
+			return
+		}
+		c.mu.Lock()
+		turn := process.turn
+		c.mu.Unlock()
+		if turn == nil {
+			return
+		}
+		c.change(process.id, turn, func(turn *chatTurn) {
+			for _, block := range claudeBlocks(message.Message.Content) {
+				if block.Type != "tool_result" {
+					continue
+				}
+				for e := range turn.state.Entries {
+					for i := range turn.state.Entries[e].Steps {
+						step := &turn.state.Entries[e].Steps[i]
+						if step.tool == block.ToolUseID {
+							step.State = "done"
+							if block.IsError {
+								step.State = "failed"
+							}
+							step.Detail = limitRunes(messageText(block.Content), 2000)
+						}
+					}
+				}
+			}
+		})
+	case "control_request":
+		if message.Request.Subtype == "can_use_tool" {
+			c.ask(process, message)
+		} else {
+			_ = process.write(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": message.RequestID, "error": "Not supported"}})
+		}
+	case "control_cancel_request":
+		c.update(process, func(turn *chatTurn) { process.answered(message.RequestID) })
+	case "result":
+		c.mu.Lock()
+		turn := process.turn
+		stopping := process.stopping
+		c.mu.Unlock()
+		if turn == nil || turn.ended {
+			return
+		}
+		failure := ""
+		if message.IsError && !stopping {
+			failure = firstNonEmpty(oneLine(message.Result, 500), oneLine(strings.Join(message.Errors, " "), 500), "Claude couldn't finish.")
+		}
+		// The transcript is written a moment later.
+		time.Sleep(400 * time.Millisecond)
+		c.finish(process.id, turn, failure)
+		process.idle.Reset(c.idleAfter)
+	}
+}
+
+// update changes the turn, starting one when Claude Code goes on by itself, such as when something it left running
+// finishes.
+func (c *claudeChats) update(process *claudeProcess, apply func(*chatTurn)) {
+	c.mu.Lock()
+	c.beginTurn(process)
+	turn := process.turn
+	apply(turn)
+	if len(process.requests) > 0 {
+		shown := process.requests[0].shown
+		turn.state.Status, turn.state.Request = "waiting", &shown
+	} else {
+		turn.state.Status, turn.state.Request = "running", nil
+	}
+	c.mu.Unlock()
+	process.idle.Stop()
+	c.notify(process.id)
+}
+
+// Requests
+
+const (
+	claudeAllow   = "once"
+	claudeSession = "session"
+	claudeDeny    = "deny"
+)
+
+func (c *claudeChats) ask(process *claudeProcess, message claudeOutput) {
+	request := &claudeRequest{id: message.RequestID, toolUseID: message.Request.ToolUseID, input: message.Request.Input}
+	if message.Request.Tool == "AskUserQuestion" {
+		var asked struct {
+			Questions []claudeQuestion `json:"questions"`
+		}
+		if json.Unmarshal(message.Request.Input, &asked) == nil && len(asked.Questions) > 0 {
+			request.questions, request.answers = asked.Questions, map[string]string{}
+			request.showQuestion()
+		}
+	}
+	if request.questions == nil {
+		for _, suggestion := range message.Request.Suggestions {
+			// Only for this chat: the others would be saved on the computer, or change how much it asks.
+			if suggestion["type"] == "addRules" {
+				suggestion["destination"] = "session"
+				request.suggestions = append(request.suggestions, suggestion)
+			}
+		}
+		choices := []string{claudeAllow}
+		if len(request.suggestions) > 0 {
+			choices = append(choices, claudeSession)
+		}
+		title, detail := claudeRequestText(message)
+		request.shown = chatRequest{ID: request.id, Title: title, Detail: detail, Choices: append(choices, claudeDeny)}
+	}
+	c.update(process, func(*chatTurn) { process.requests = append(process.requests, request) })
+}
+
+func claudeRequestText(message claudeOutput) (string, string) {
+	var input struct {
+		Command string `json:"command"`
+		Path    string `json:"file_path"`
+		URL     string `json:"url"`
+		Plan    string `json:"plan"`
+	}
+	_ = json.Unmarshal(message.Request.Input, &input)
+	detail := firstNonEmpty(input.Command, input.Path, input.URL, input.Plan)
+	if detail == "" {
+		detail = string(message.Request.Input)
+	}
+	title := message.Request.Title
+	switch message.Request.Tool {
+	case "Bash", "PowerShell":
+		title = "Run this command?"
+	case "Write", "Edit", "MultiEdit", "NotebookEdit":
+		title = "Change this file?"
+	case "Read":
+		title = "Read this file?"
+	case "ExitPlanMode":
+		title = "Start on this plan?"
+	}
+	if title == "" {
+		title = "Allow " + firstNonEmpty(message.Request.DisplayName, message.Request.Tool) + "?"
+	}
+	return oneLine(title, 200), limitRunes(detail, 2000)
+}
+
+func (r *claudeRequest) showQuestion() {
+	question := r.questions[len(r.answers)]
+	var details, choices []string
+	for _, option := range question.Options {
+		choices = append(choices, option.Label)
+		if option.Description != "" {
+			details = append(details, option.Label+": "+option.Description)
+		}
+	}
+	// Each question has an id of its own, so a client shows the next one.
+	r.shown = chatRequest{ID: fmt.Sprintf("%s-%d", r.id, len(r.answers)), Title: question.Question, Detail: strings.Join(details, "\n\n"), Choices: append(choices, claudeDeny)}
+}
+
+// answered takes a request off the list. The hub's lock is held.
+func (p *claudeProcess) answered(id string) {
+	for i, request := range p.requests {
+		if request.id == id {
+			p.requests = append(p.requests[:i], p.requests[i+1:]...)
+			return
+		}
+	}
+}
+
+func (c *claudeChats) answer(id, shownID, choice string) error {
+	c.processMu.Lock()
+	process := c.processes[id]
+	c.processMu.Unlock()
+	gone := &requestError{http.StatusConflict, "That was already answered"}
+	if process == nil {
+		return gone
+	}
+	c.mu.Lock()
+	if len(process.requests) == 0 || process.requests[0].shown.ID != shownID {
+		c.mu.Unlock()
+		return gone
+	}
+	request := process.requests[0]
+	allowed := false
+	for _, offered := range request.shown.Choices {
+		allowed = allowed || offered == choice
+	}
+	if !allowed {
+		c.mu.Unlock()
+		return &requestError{http.StatusBadRequest, "That isn't one of the choices"}
+	}
+	response := map[string]any{"behavior": "allow", "updatedInput": request.input, "toolUseID": request.toolUseID}
+	finished := true
+	switch {
+	case choice == claudeDeny:
+		response = map[string]any{"behavior": "deny", "message": "The user said no.", "toolUseID": request.toolUseID}
+	case request.questions != nil:
+		request.answers[request.questions[len(request.answers)].Question] = choice
+		if finished = len(request.answers) >= len(request.questions); finished {
+			response["updatedInput"] = map[string]any{"questions": json.RawMessage(claudeQuestions(request.input)), "answers": request.answers}
+		} else {
+			request.showQuestion()
+		}
+	case choice == claudeSession:
+		response["updatedPermissions"] = request.suggestions
+	}
+	c.mu.Unlock()
+	if finished {
+		if err := process.write(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": request.id, "response": response}}); err != nil {
+			return &requestError{http.StatusBadGateway, "Claude stopped. Try again."}
+		}
+	}
+	c.update(process, func(*chatTurn) {
+		if finished {
+			process.answered(request.id)
+		}
+	})
+	return nil
+}
+
+func claudeQuestions(input json.RawMessage) []byte {
+	var asked struct {
+		Questions json.RawMessage `json:"questions"`
+	}
+	_ = json.Unmarshal(input, &asked)
+	return asked.Questions
+}
+
+func (c *claudeChats) stop(id string) error {
+	c.processMu.Lock()
+	process := c.processes[id]
+	c.processMu.Unlock()
+	if process == nil {
+		return &requestError{http.StatusConflict, "Claude isn't working on anything here"}
+	}
+	c.mu.Lock()
+	process.stopping = true
+	process.requests = nil
+	c.mu.Unlock()
+	if err := process.write(map[string]any{"type": "control_request", "request_id": newUUID(), "request": map[string]any{"subtype": "interrupt"}}); err != nil {
+		return &requestError{http.StatusBadGateway, "Claude already stopped"}
+	}
+	return nil
+}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 const platformName = "macOS"
@@ -111,11 +112,14 @@ func loadOpenCodeProjects() []project {
 // runApp runs the server for the menu bar app. It exits with the error on stderr if it can't start, and when
 // STUPID_PROJECTS_PARENT_PIPE is set, once stdin closes, so it doesn't outlive the app that started it.
 func runApp() {
+	followsParent := os.Getenv("STUPID_PROJECTS_PARENT_PIPE") != ""
+	// Not for the programs this starts.
+	_ = os.Unsetenv("STUPID_PROJECTS_PARENT_PIPE")
 	if _, err := startServer(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if os.Getenv("STUPID_PROJECTS_PARENT_PIPE") != "" {
+	if followsParent {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		logEvent("web server exiting: the app that started it is gone")
 		os.Exit(0)
@@ -126,3 +130,13 @@ func runApp() {
 // Both are assumed, so that a missing one shows as an error.
 func claudeInstalled() bool   { return true }
 func openCodeInstalled() bool { return true }
+
+// claudeCommand is `claude` to keep running, rather than run to the end as runClaude does.
+func claudeCommand(args []string) (*exec.Cmd, error) {
+	return exec.Command("/bin/zsh", append([]string{"-ilc", `claude "$@"`, "zsh"}, args...)...), nil
+}
+
+// terminateProcess ends another program, such as Claude Code in a terminal.
+func terminateProcess(pid int) error {
+	return syscall.Kill(pid, syscall.SIGTERM)
+}

@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -176,9 +175,14 @@ func splitUploads(message string) (string, []chatFile) {
 	return strings.TrimSpace(message), files
 }
 
-// imageURLs are the images among the files as data URLs, as far as they fit in a request.
-func imageURLs(files []chatFile) []string {
-	var urls []string
+type uploadedImage struct {
+	kind string
+	data []byte
+}
+
+// uploadedImages are the images among the files, as far as they fit in a request.
+func uploadedImages(files []chatFile) []uploadedImage {
+	var images []uploadedImage
 	total := int64(0)
 	for _, file := range files {
 		kind := uploadImageType(file.Name)
@@ -195,7 +199,7 @@ func imageURLs(files []chatFile) []string {
 			continue
 		}
 		total += info.Size()
-		urls = append(urls, "data:"+kind+";base64,"+base64.StdEncoding.EncodeToString(data))
+		images = append(images, uploadedImage{kind, data})
 	}
-	return urls
+	return images
 }

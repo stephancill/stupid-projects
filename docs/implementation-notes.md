@@ -280,3 +280,13 @@
 - `POST /api/chats/<agent>/upload?name=` with the file as an `application/octet-stream` body (up to 25 MB) saves it and answers `{ id, name }`. `POST messages` takes such ids in `files`, and rows list theirs in `files`. `GET files?file=<id>` returns one, always as data to download.
 - They are saved in `uploads` in the data folder, or in `STUPID_PROJECTS_UPLOADS`, each in a folder with a random name, and are never deleted.
 - Hermes gets a note with each file's path, in the words it uses for files from its other platforms, so its tools can open them. JPEG, PNG, GIF and WebP images also go to the model as images, up to 6 MB together, since Hermes takes requests up to 10 MB; larger ones only by path. A message sent while Hermes works carries only the notes. The notes are taken out again when messages are read.
+
+## 2026-12-11 (Claude Code chats)
+
+- `/api/chats/claude/…` reads and continues Claude Code sessions (`server/claude.go`). A turn runs in `claude --print --input-format stream-json --output-format stream-json --permission-prompt-tool stdio`, with `--resume <id>`, or `--session-id` for a new one. This is the protocol the Agent SDK speaks; its control messages aren't documented, so they were taken from what SDK 0.3.337 exchanges with Claude Code 2.1.337. Using it directly avoids shipping the SDK, a 60 MB program, to every computer. The process stays for 10 minutes after its last turn, then ends.
+- Reading never starts Claude Code: `server/claude_transcript.go` pages backwards through the transcript, whose byte offsets order the rows. While a client watches, a growing transcript (such as of a session in a terminal) counts as a change. Claude Code's transcript format isn't documented either.
+- Two programs writing to one session lose messages, so sending to one that is open elsewhere closes it there first (`claude stop` for a background one, else ending its process). When it's busy, `POST messages` answers 428 unless it has `takeOver: true`.
+- Permission requests offer once, for this session (the rules Claude Code suggests, never saved), or deny. `AskUserQuestion` is asked one question at a time.
+- `POST messages` for a new session takes `path` or `name`, like `/api/sessions` and `/api/projects`.
+- Claude Code marks these sessions as a script's, which the history leaves out, so their ids are kept in `claude-chats` in the data folder. They don't have Remote Control.
+- `STUPID_PROJECTS_PARENT_PIPE` is no longer passed on to programs the server starts, such as Claude Code and everything run in it.

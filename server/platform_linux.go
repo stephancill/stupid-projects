@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 )
 
 const platformName = "Linux"
@@ -77,4 +78,14 @@ func runApp() {
 		os.Exit(1)
 	}
 	select {}
+}
+
+// claudeCommand is `claude` to keep running, rather than run to the end as runClaude does.
+func claudeCommand(args []string) (*exec.Cmd, error) {
+	return exec.Command("claude", args...), nil
+}
+
+// terminateProcess ends another program, such as Claude Code in a terminal.
+func terminateProcess(pid int) error {
+	return syscall.Kill(pid, syscall.SIGTERM)
 }

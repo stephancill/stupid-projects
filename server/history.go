@@ -102,7 +102,7 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 		}
 		if session.Agent == "claude" {
 			details := readTranscript(session.transcript, session.UpdatedAt)
-			if details.hidden {
+			if details.title == "" || details.script && !isOwnClaudeChat(session.ID) {
 				continue
 			}
 			session.Title, session.Preview = details.title, details.preview
@@ -127,7 +127,7 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 
 type transcriptDetails struct {
 	title, preview string
-	hidden         bool // nothing was said, or a script ran it
+	script         bool // a script ran it, or this server did
 	modified       int64
 }
 
@@ -159,15 +159,14 @@ const (
 )
 
 func parseTranscript(path string) transcriptDetails {
-	hidden := transcriptDetails{hidden: true}
 	file, err := os.Open(path)
 	if err != nil {
-		return hidden
+		return transcriptDetails{}
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return hidden
+		return transcriptDetails{}
 	}
 	var head, tail []byte
 	if info.Size() <= transcriptHead+transcriptTail {
@@ -232,7 +231,7 @@ func parseTranscript(path string) transcriptDetails {
 		title:   firstNonEmpty(oneLine(custom, 100), oneLine(generated, 100), oneLine(first, 100), oneLine(lastPrompt, 100)),
 		preview: firstNonEmpty(oneLine(reply, 200), oneLine(lastPrompt, 200), oneLine(first, 200)),
 	}
-	details.hidden = details.title == "" || strings.HasPrefix(entrypoint, "sdk")
+	details.script = strings.HasPrefix(entrypoint, "sdk")
 	return details
 }
 
@@ -309,7 +308,7 @@ func (s *server) resumeSession(w http.ResponseWriter, id, agent string) {
 	}
 	logEvent(fmt.Sprintf("web resume agent=%s id=%s error=%v", agent, id, err))
 	if err != nil {
-		var failed *resumeError
+		var failed *requestError
 		if errors.As(err, &failed) {
 			text(w, failed.status, failed.message)
 		} else {
@@ -325,12 +324,12 @@ func (s *server) resumeSession(w http.ResponseWriter, id, agent string) {
 	go s.refresh()
 }
 
-type resumeError struct {
+type requestError struct {
 	status  int
 	message string
 }
 
-func (e *resumeError) Error() string { return e.message }
+func (e *requestError) Error() string { return e.message }
 
 // resumeMu: Claude Code copies a session that is resumed while it runs, so two requests must not race.
 var resumeMu sync.Mutex
@@ -351,10 +350,10 @@ func (s *server) resumeClaudeSession(sessionID string) (string, string, error) {
 		}
 	}
 	if path == "" {
-		return "", "", &resumeError{http.StatusNotFound, "That session no longer exists"}
+		return "", "", &requestError{http.StatusNotFound, "That session no longer exists"}
 	}
 	if info, err := os.Stat(path); err != nil || !info.IsDir() {
-		return "", "", &resumeError{http.StatusConflict, path + " no longer exists"}
+		return "", "", &requestError{http.StatusConflict, path + " no longer exists"}
 	}
 	listed := runClaude([]string{"agents", "--json", "--all"}, "")
 	var agents []struct {
@@ -374,7 +373,7 @@ func (s *server) resumeClaudeSession(sessionID string) (string, string, error) {
 		}
 		if agent.PID != 0 {
 			if agent.Kind != "background" {
-				return "", "", &resumeError{http.StatusConflict, "This session is open in a terminal. Close it there first."}
+				return "", "", &requestError{http.StatusConflict, "This session is open in a terminal. Close it there first."}
 			}
 			return path, s.remoteURL(agent.ID, sessionID, agent.StartedAt), nil
 		}

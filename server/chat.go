@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,13 +18,21 @@ type chatAdapter interface {
 	messages(id, cursor string) ([]chatEntry, string, error)
 	// send starts a turn, or adds to the one running, and returns the session's id and the message's row. An empty
 	// id is a new session.
-	send(id, message string, files []chatFile) (string, chatEntry, error)
+	send(message chatMessage) (string, chatEntry, error)
 	stop(id string) error
 	// answer responds to the request a session is waiting on.
 	answer(id, request, choice string) error
 	// subscribe signals the channel whenever state(id) changes, until the function it returns is called.
 	subscribe(id string) (<-chan struct{}, func())
 	state(id string) chatState
+}
+
+// chatMessage is a message to send.
+type chatMessage struct {
+	id, text string // an empty id is a new session
+	files    []chatFile
+	folder   string // where a new session works, for agents that work in folders
+	takeOver bool   // stop what a session open elsewhere is doing
 }
 
 // chatEntry is a row of a chat. Order orders rows across pages.
@@ -93,6 +102,11 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 		Files   []string `json:"files"`
 		Request string   `json:"request"`
 		Choice  string   `json:"choice"`
+		// For a new session of an agent that works in folders: a project's path, a new project's name, or neither
+		// for the scratch folder.
+		Path     string `json:"path"`
+		Name     string `json:"name"`
+		TakeOver bool   `json:"takeOver"`
 	}
 	id := query.Get("id")
 	if r.Method == http.MethodPost {
@@ -134,7 +148,15 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 			}
 			files = append(files, chatFile{ID: id, Name: filepath.Base(path)})
 		}
-		started, entry, err := adapter.send(id, message, files)
+		sending := chatMessage{id: id, text: message, files: files, takeOver: request.TakeOver}
+		if isNew && agent == "claude" {
+			var err error
+			if sending.folder, err = sessionFolder(request.Path, request.Name); err != nil {
+				chatFailure(w, err)
+				return
+			}
+		}
+		started, entry, err := adapter.send(sending)
 		logEvent(fmt.Sprintf("chat send agent=%s id=%s error=%v", agent, started, err))
 		if err != nil {
 			chatFailure(w, err)
@@ -161,7 +183,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 }
 
 func chatFailure(w http.ResponseWriter, err error) {
-	var failed *resumeError
+	var failed *requestError
 	if errors.As(err, &failed) {
 		text(w, failed.status, failed.message)
 		return
@@ -208,4 +230,120 @@ func streamChat(w http.ResponseWriter, r *http.Request, adapter chatAdapter, id 
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+// chatTurn is a session's latest turn.
+type chatTurn struct {
+	id      string
+	after   int64 // where the stored messages before the turn end
+	state   chatState
+	ended   bool
+	lastSeq int64
+}
+
+func (t *chatTurn) add(kind, text string) chatEntry {
+	n := len(t.state.Entries)
+	entry := chatEntry{ID: fmt.Sprintf("live-%s-%d", t.id, n), Order: liveOrder + int64(n), Kind: kind, Text: text, At: time.Now().UnixMilli()}
+	t.state.Entries = append(t.state.Entries, entry)
+	return entry
+}
+
+func (t *chatTurn) addMessage(text string, files []chatFile) chatEntry {
+	t.add("user", text)
+	entry := &t.state.Entries[len(t.state.Entries)-1]
+	entry.Files = files
+	return *entry
+}
+
+// newest is the last row of the kind, wherever it is.
+func (t *chatTurn) newest(kind string) *chatEntry {
+	for i := len(t.state.Entries) - 1; i >= 0; i-- {
+		if t.state.Entries[i].Kind == kind {
+			return &t.state.Entries[i]
+		}
+	}
+	return nil
+}
+
+// last is the row being added to, when it is of the kind.
+func (t *chatTurn) last(kind string) *chatEntry {
+	if n := len(t.state.Entries); n > 0 && t.state.Entries[n-1].Kind == kind {
+		return &t.state.Entries[n-1]
+	}
+	return nil
+}
+
+// chatHub keeps sessions' turns and tells clients when they change.
+type chatHub struct {
+	mu          sync.Mutex
+	turns       map[string]*chatTurn
+	subscribers map[string]map[chan struct{}]bool
+}
+
+func newChatHub() chatHub {
+	return chatHub{turns: map[string]*chatTurn{}, subscribers: map[string]map[chan struct{}]bool{}}
+}
+
+func (h *chatHub) change(id string, turn *chatTurn, apply func(*chatTurn)) {
+	h.mu.Lock()
+	apply(turn)
+	h.mu.Unlock()
+	h.notify(id)
+}
+
+func (h *chatHub) finish(id string, turn *chatTurn, failure string) {
+	h.change(id, turn, func(turn *chatTurn) {
+		turn.ended = true
+		turn.state.Status = "idle"
+		turn.state.Request = nil
+		turn.state.Entries = nil
+		turn.state.Error = failure
+		turn.state.Turn = turn.id + "-ended"
+	})
+}
+
+func (h *chatHub) notify(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for channel := range h.subscribers[id] {
+		select {
+		case channel <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *chatHub) subscribe(id string) (<-chan struct{}, func()) {
+	channel := make(chan struct{}, 1)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.subscribers[id] == nil {
+		h.subscribers[id] = map[chan struct{}]bool{}
+	}
+	h.subscribers[id][channel] = true
+	return channel, func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		delete(h.subscribers[id], channel)
+		if len(h.subscribers[id]) == 0 {
+			delete(h.subscribers, id)
+		}
+	}
+}
+
+func (h *chatHub) state(id string) chatState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	turn := h.turns[id]
+	if turn == nil {
+		return chatState{Status: "idle", Entries: []chatEntry{}}
+	}
+	// A copy, since the turn goes on changing.
+	state := turn.state
+	state.Entries = make([]chatEntry, len(turn.state.Entries))
+	for i, entry := range turn.state.Entries {
+		entry.Steps = append([]chatStep(nil), entry.Steps...)
+		state.Entries[i] = entry
+	}
+	return state
 }

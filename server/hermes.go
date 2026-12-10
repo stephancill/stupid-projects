@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,25 +26,15 @@ type hermesChats struct {
 	// endpoint is the API's address and key, or empty when it isn't set up.
 	endpoint func() (string, string)
 
-	mu          sync.Mutex
-	runs        map[string]*hermesRun // each session's latest
-	subscribers map[string]map[chan struct{}]bool
+	chatHub
 
 	listMu   sync.Mutex
 	listed   []pastSession
 	listedAt time.Time
 }
 
-type hermesRun struct {
-	id      string
-	after   int64 // the last message before the turn
-	state   chatState
-	ended   bool
-	lastSeq int64
-}
-
 func newHermesChats(endpoint func() (string, string)) *hermesChats {
-	return &hermesChats{endpoint: endpoint, runs: map[string]*hermesRun{}, subscribers: map[string]map[chan struct{}]bool{}}
+	return &hermesChats{endpoint: endpoint, chatHub: newChatHub()}
 }
 
 // hermesEndpoint reads Hermes' own settings, so its key lives in one place.
@@ -82,7 +73,7 @@ func (h *hermesChats) available() bool {
 func (h *hermesChats) open(ctx context.Context, method, path string, body any) (*http.Response, error) {
 	base, key := h.endpoint()
 	if base == "" {
-		return nil, &resumeError{http.StatusNotFound, "Hermes isn't set up on this computer"}
+		return nil, &requestError{http.StatusNotFound, "Hermes isn't set up on this computer"}
 	}
 	var reader io.Reader
 	if body != nil {
@@ -100,7 +91,7 @@ func (h *hermesChats) open(ctx context.Context, method, path string, body any) (
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		logEvent("hermes unreachable error=" + err.Error())
-		return nil, &resumeError{http.StatusServiceUnavailable, "Hermes isn't running, or is still starting"}
+		return nil, &requestError{http.StatusServiceUnavailable, "Hermes isn't running, or is still starting"}
 	}
 	if response.StatusCode/100 == 2 {
 		return response, nil
@@ -123,9 +114,9 @@ func (h *hermesChats) open(ctx context.Context, method, path string, body any) (
 	case http.StatusTooManyRequests:
 		message = "Hermes is busy. Try again in a moment."
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, &resumeError{http.StatusBadGateway, "Hermes refused the request"}
+		return nil, &requestError{http.StatusBadGateway, "Hermes refused the request"}
 	}
-	return nil, &resumeError{response.StatusCode, message}
+	return nil, &requestError{response.StatusCode, message}
 }
 
 func (h *hermesChats) call(method, path string, body, value any) error {
@@ -226,7 +217,7 @@ func (h *hermesChats) messages(id, cursor string) ([]chatEntry, string, error) {
 	if cursor != "" {
 		var err error
 		if offset, err = strconv.Atoi(cursor); err != nil || offset < 0 {
-			return nil, "", &resumeError{http.StatusBadRequest, "Invalid cursor"}
+			return nil, "", &requestError{http.StatusBadRequest, "Invalid cursor"}
 		}
 	}
 	messages, err := h.page(id, offset, hermesPage)
@@ -240,7 +231,7 @@ func (h *hermesChats) messages(id, cursor string) ([]chatEntry, string, error) {
 	}
 	// The running turn's own messages are in its state.
 	h.mu.Lock()
-	run := h.runs[id]
+	run := h.turns[id]
 	if run != nil && !run.ended {
 		kept := messages[:0]
 		for _, message := range messages {
@@ -394,7 +385,8 @@ func limitRunes(value string, limit int) string {
 	return value
 }
 
-func (h *hermesChats) send(id, message string, files []chatFile) (string, chatEntry, error) {
+func (h *hermesChats) send(sent chatMessage) (string, chatEntry, error) {
+	id, message, files := sent.id, sent.text, sent.files
 	// Hermes' tools open files by path; images it also sees.
 	said := message
 	for _, file := range files {
@@ -404,7 +396,7 @@ func (h *hermesChats) send(id, message string, files []chatFile) (string, chatEn
 	}
 	message = strings.TrimSpace(message)
 	h.mu.Lock()
-	current := h.runs[id]
+	current := h.turns[id]
 	running := current != nil && !current.ended
 	h.mu.Unlock()
 	if running {
@@ -412,7 +404,7 @@ func (h *hermesChats) send(id, message string, files []chatFile) (string, chatEn
 			return id, chatEntry{}, err
 		}
 		var entry chatEntry
-		h.change(id, current, func(run *hermesRun) { entry = run.addMessage(said, files) })
+		h.change(id, current, func(run *chatTurn) { entry = run.addMessage(said, files) })
 		return id, entry, nil
 	}
 	if id == "" {
@@ -433,7 +425,7 @@ func (h *hermesChats) send(id, message string, files []chatFile) (string, chatEn
 	if err != nil {
 		return id, chatEntry{}, err
 	}
-	run := &hermesRun{lastSeq: -1, state: chatState{Status: "running"}}
+	run := &chatTurn{lastSeq: -1, state: chatState{Status: "running"}}
 	if len(latest) > 0 {
 		run.after = latest[len(latest)-1].ID
 	}
@@ -441,10 +433,10 @@ func (h *hermesChats) send(id, message string, files []chatFile) (string, chatEn
 		ID string `json:"run_id"`
 	}
 	input := any(message)
-	if images := imageURLs(files); len(images) > 0 {
+	if images := uploadedImages(files); len(images) > 0 {
 		parts := []any{map[string]any{"type": "text", "text": message}}
 		for _, image := range images {
-			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": image}})
+			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:" + image.kind + ";base64," + base64.StdEncoding.EncodeToString(image.data)}})
 		}
 		input = []any{map[string]any{"role": "user", "content": parts}}
 	}
@@ -458,37 +450,15 @@ func (h *hermesChats) send(id, message string, files []chatFile) (string, chatEn
 	run.state.Turn = started.ID
 	entry := run.addMessage(said, files)
 	h.mu.Lock()
-	h.runs[id] = run
+	h.turns[id] = run
 	h.mu.Unlock()
 	h.notify(id)
 	go h.follow(id, run)
 	return id, entry, nil
 }
 
-func (r *hermesRun) add(kind, text string) chatEntry {
-	n := len(r.state.Entries)
-	entry := chatEntry{ID: fmt.Sprintf("live-%s-%d", r.id, n), Order: liveOrder + int64(n), Kind: kind, Text: text, At: time.Now().UnixMilli()}
-	r.state.Entries = append(r.state.Entries, entry)
-	return entry
-}
-
-func (r *hermesRun) addMessage(text string, files []chatFile) chatEntry {
-	r.add("user", text)
-	entry := &r.state.Entries[len(r.state.Entries)-1]
-	entry.Files = files
-	return *entry
-}
-
-// last is the row being added to, when it is of the kind.
-func (r *hermesRun) last(kind string) *chatEntry {
-	if n := len(r.state.Entries); n > 0 && r.state.Entries[n-1].Kind == kind {
-		return &r.state.Entries[n-1]
-	}
-	return nil
-}
-
 // follow reads a run's events until it ends, reconnecting where it left off.
-func (h *hermesChats) follow(id string, run *hermesRun) {
+func (h *hermesChats) follow(id string, run *chatTurn) {
 	failures := 0
 	for {
 		ended, read := h.readEvents(id, run)
@@ -509,7 +479,7 @@ func (h *hermesChats) follow(id string, run *hermesRun) {
 			return
 		}
 		if err != nil {
-			var failed *resumeError
+			var failed *requestError
 			failures++
 			// A restarted gateway has forgotten the run.
 			if failures >= 60 || errors.As(err, &failed) && failed.status == http.StatusNotFound {
@@ -537,7 +507,7 @@ type hermesEvent struct {
 	Choices         []string `json:"choices"`
 }
 
-func (h *hermesChats) readEvents(id string, run *hermesRun) (ended, read bool) {
+func (h *hermesChats) readEvents(id string, run *chatTurn) (ended, read bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Hermes sends something every 10 seconds.
@@ -568,7 +538,7 @@ func (h *hermesChats) readEvents(id string, run *hermesRun) (ended, read bool) {
 					h.end(id, run, status, failure)
 					return true, true
 				}
-				h.change(id, run, func(run *hermesRun) { run.apply(event) })
+				h.change(id, run, func(run *chatTurn) { run.apply(event) })
 			}
 		}
 		if err != nil {
@@ -577,7 +547,7 @@ func (h *hermesChats) readEvents(id string, run *hermesRun) (ended, read bool) {
 	}
 }
 
-func (r *hermesRun) apply(event hermesEvent) {
+func (r *chatTurn) apply(event hermesEvent) {
 	switch event.Event {
 	case "message.delta":
 		if r.last("agent") == nil {
@@ -625,84 +595,27 @@ func (r *hermesRun) apply(event hermesEvent) {
 	}
 }
 
-func (h *hermesChats) end(id string, run *hermesRun, status, failure string) {
-	h.change(id, run, func(run *hermesRun) {
-		run.ended = true
-		run.state.Status = "idle"
-		run.state.Request = nil
-		run.state.Entries = nil
-		run.state.Turn = run.id + "-ended"
-		switch status {
-		case "failed":
-			run.state.Error = firstNonEmpty(failure, "Hermes couldn't finish.")
-		case "interrupted":
-			run.state.Error = "Hermes restarted before it finished."
-		}
-	})
+func (h *hermesChats) end(id string, run *chatTurn, status, failure string) {
+	switch status {
+	case "failed":
+		failure = firstNonEmpty(failure, "Hermes couldn't finish.")
+	case "interrupted":
+		failure = "Hermes restarted before it finished."
+	default:
+		failure = ""
+	}
+	h.finish(id, run, failure)
 	h.listMu.Lock()
 	h.listedAt = time.Time{}
 	h.listMu.Unlock()
 }
 
-func (h *hermesChats) change(id string, run *hermesRun, apply func(*hermesRun)) {
-	h.mu.Lock()
-	apply(run)
-	h.mu.Unlock()
-	h.notify(id)
-}
-
-func (h *hermesChats) notify(id string) {
+func (h *hermesChats) running(id string) (*chatTurn, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for channel := range h.subscribers[id] {
-		select {
-		case channel <- struct{}{}:
-		default:
-		}
-	}
-}
-
-func (h *hermesChats) subscribe(id string) (<-chan struct{}, func()) {
-	channel := make(chan struct{}, 1)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.subscribers[id] == nil {
-		h.subscribers[id] = map[chan struct{}]bool{}
-	}
-	h.subscribers[id][channel] = true
-	return channel, func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		delete(h.subscribers[id], channel)
-		if len(h.subscribers[id]) == 0 {
-			delete(h.subscribers, id)
-		}
-	}
-}
-
-func (h *hermesChats) state(id string) chatState {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	run := h.runs[id]
-	if run == nil {
-		return chatState{Status: "idle", Entries: []chatEntry{}}
-	}
-	// A copy, since the run goes on changing.
-	state := run.state
-	state.Entries = make([]chatEntry, len(run.state.Entries))
-	for i, entry := range run.state.Entries {
-		entry.Steps = append([]chatStep(nil), entry.Steps...)
-		state.Entries[i] = entry
-	}
-	return state
-}
-
-func (h *hermesChats) running(id string) (*hermesRun, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	run := h.runs[id]
+	run := h.turns[id]
 	if run == nil || run.ended {
-		return nil, &resumeError{http.StatusConflict, "Hermes isn't working on anything here"}
+		return nil, &requestError{http.StatusConflict, "Hermes isn't working on anything here"}
 	}
 	return run, nil
 }

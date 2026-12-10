@@ -98,7 +98,7 @@ func TestHermesTurn(t *testing.T) {
 	if err := hermes.stop("new"); err == nil {
 		t.Error("stopped a session that isn't running")
 	}
-	id, sent, err := hermes.send("", "hi", nil)
+	id, sent, err := hermes.send(chatMessage{text: "hi"})
 	if err != nil || id != "new" || sent.Text != "hi" || sent.Order < liveOrder {
 		t.Fatal(id, sent, err)
 	}
@@ -108,7 +108,7 @@ func TestHermesTurn(t *testing.T) {
 		}
 	}
 	// The turn's own messages stay out of the stored ones until it ends.
-	hermes.runs[id].after = 2
+	hermes.turns[id].after = 2
 	if entries, _, _ := hermes.messages(id, ""); len(entries) != 3 {
 		t.Errorf("%d stored rows during a turn, want 3", len(entries))
 	}
@@ -139,7 +139,7 @@ func TestHermesTurn(t *testing.T) {
 	}
 	events <- `{"event":"approval.responded"}`
 	waitFor(t, "the answer", func() bool { return hermes.state(id).Status == "running" })
-	if _, _, err := hermes.send(id, "more", nil); err != nil {
+	if _, _, err := hermes.send(chatMessage{id: id, text: "more"}); err != nil {
 		t.Error(err)
 	}
 	if call := <-calls; call != "POST /v1/runs/run_1/steer map[input:more]" {
