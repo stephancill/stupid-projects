@@ -30,6 +30,11 @@ func newProjectsRoot() string {
 	return filepath.Join(home, "environments", "personal")
 }
 
+// scratchFolder is where sessions without a project run.
+func scratchFolder() string {
+	return filepath.Join(newProjectsRoot(), "scratch")
+}
+
 // pathKey compares paths case-insensitively, like Windows.
 func pathKey(path string) string { return strings.ToLower(path) }
 

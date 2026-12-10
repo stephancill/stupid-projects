@@ -397,17 +397,22 @@ func (s *server) resumeClaudeSession(sessionID string) (string, string, error) {
 	if result.status != 0 || background == "" {
 		return "", "", errors.New(result.failure("claude --resume"))
 	}
-	// Remote Control takes a few seconds. `claude logs` is asked directly, since the transcript can still hold the
-	// link of an earlier run.
+	return path, s.waitForRemoteURL(background), nil
+}
+
+// waitForRemoteURL is the link of a background session that just started, or empty if it takes too long. Remote
+// Control takes a few seconds. `claude logs` is asked directly, since a resumed session's transcript can still hold
+// the link of an earlier run.
+func (s *server) waitForRemoteURL(id string) string {
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(time.Second) {
-		matches := remoteURLPattern.FindAllString(runClaude([]string{"logs", background}, "").output, -1)
+		matches := remoteURLPattern.FindAllString(runClaude([]string{"logs", id}, "").output, -1)
 		if len(matches) > 0 {
 			link := matches[len(matches)-1]
 			s.remoteURLsMu.Lock()
-			s.remoteURLs[background] = remoteURLLookup{link, time.Now()}
+			s.remoteURLs[id] = remoteURLLookup{link, time.Now()}
 			s.remoteURLsMu.Unlock()
-			return path, link, nil
+			return link
 		}
 	}
-	return path, "", nil
+	return ""
 }

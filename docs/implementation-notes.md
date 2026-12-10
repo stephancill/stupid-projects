@@ -267,3 +267,8 @@
 - Linux: `platform_linux.go`, installed by `scripts/deploy-linux.sh` as the systemd service `stupid-projects` with a 128 MB memory limit. It logs to the journal. OpenCode's projects aren't listed there. Tested on a Raspberry Pi 3.
 - `tailscale serve` may use any HTTPS port; 443 is preferred when several proxy to the app. Passkeys check the origin with its port.
 - Tested 2026-12-10 against Hermes on the Pi: a new chat with a terminal command, stopping a turn, and paging a Telegram conversation. Permission requests and steering are only tested against a fake.
+
+## 2026-12-10 (sessions without a project)
+
+- `POST /api/sessions` without a `path` starts the session in the scratch folder, made if it's missing: `~/scratch` on macOS and Linux, and `%USERPROFILE%\environments\personal\scratch` on Windows. Claude Code must trust it, like any folder.
+- `wait: true` on `POST /api/sessions` and `POST /api/projects` waits up to 15 seconds for a new Claude Code session's link and adds it as `url`.

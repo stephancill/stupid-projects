@@ -29,6 +29,12 @@ func newProjectsRoot() string {
 	return filepath.Join(home, "environments", "personal", "pus")
 }
 
+// scratchFolder is where sessions without a project run.
+func scratchFolder() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "scratch")
+}
+
 func pathKey(path string) string { return path }
 
 func hideWindow(*exec.Cmd) {}
