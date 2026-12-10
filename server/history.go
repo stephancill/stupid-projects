@@ -36,7 +36,7 @@ const (
 	maxHistoryPage     = 100
 )
 
-var historyCursorPattern = regexp.MustCompile(`^(\d{1,15})_([A-Za-z0-9_-]{1,64})$`)
+var historyCursorPattern = regexp.MustCompile(`^(\d{1,15})_([A-Za-z0-9_.:-]{1,128})$`)
 
 // before orders sessions newest first, by id when they are equally old, so a cursor has one place in the list.
 func (s pastSession) before(updatedAt int64, id string) bool {
@@ -48,7 +48,7 @@ func (s pastSession) before(updatedAt int64, id string) bool {
 
 // history is a page of sessions, newest first, of one project or of all with an empty path. The next cursor is
 // empty on the last page.
-func history(path, cursor string, limit int) ([]pastSession, string, error) {
+func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession, string, error) {
 	var afterTime int64
 	afterID := ""
 	if cursor != "" {
@@ -76,6 +76,13 @@ func history(path, cursor string, limit int) ([]pastSession, string, error) {
 		logEvent("opencode history failed error=" + err.Error())
 	}
 	all = append(all, openCode...)
+	if hermes != nil && hermes.available() {
+		chats, err := hermes.history()
+		if err != nil {
+			logEvent("hermes history failed error=" + err.Error())
+		}
+		all = append(all, chats...)
+	}
 	for _, p := range loadProjects(0) {
 		names[pathKey(p.Path)] = p.displayName()
 	}
@@ -104,7 +111,9 @@ func history(path, cursor string, limit int) ([]pastSession, string, error) {
 			last := page[len(page)-1]
 			return page, fmt.Sprintf("%d_%s", last.UpdatedAt, last.ID), nil
 		}
-		session.Project = names[pathKey(session.Path)]
+		if session.Project == "" {
+			session.Project = names[pathKey(session.Path)]
+		}
 		if session.Project == "" {
 			session.Project = project{Path: session.Path}.displayName()
 		}
@@ -276,7 +285,7 @@ func (s *server) listHistory(w http.ResponseWriter, query url.Values) {
 		}
 		limit = parsed
 	}
-	sessions, next, err := history(query.Get("path"), query.Get("cursor"), limit)
+	sessions, next, err := history(query.Get("path"), query.Get("cursor"), limit, s.hermes)
 	if err != nil {
 		text(w, http.StatusBadRequest, err.Error())
 		return

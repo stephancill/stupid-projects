@@ -257,3 +257,13 @@
   - Resuming a running session makes a copy, so a running background session is only opened, and one in a terminal answers 409. Running means `claude agents --json --all` lists it with a `pid`.
   - A stopped background session keeps its ID and Remote Control link when resumed with `claude --bg --resume <id>` and nothing else. Any other option makes a copy.
   - A session that only ran in a terminal keeps its ID with `claude --bg --resume <id> --remote-control <title>`.
+
+## 2026-12-10 (chats, Hermes and Linux)
+
+- `/api/chats/<agent>/<action>` lets a client read and continue an agent's sessions, through a `chatAdapter` per agent (`server/chat.go`). Hermes is the only one so far. `GET messages?id=&cursor=` is a page of rows (`user`, `agent`, `steps`, `notice`), oldest first; `POST messages {id, text}` sends, with an empty id for a new chat, and steers a turn that is running; `POST stop {id}`; `POST answer {id, request, choice}` answers a permission request; `GET events?id=` streams the turn in progress. A running turn's rows are only in the stream, and `messages` leaves them out until the turn ends, when the state's `turn` changes.
+- `server/hermes.go` uses Hermes' API server on loopback, found through `API_SERVER_ENABLED`, `API_SERVER_KEY` and `API_SERVER_PORT` in `~/.hermes/.env` (or `HERMES_HOME`). Turns are Hermes runs (`/v1/runs` with a `session_id`), which go on when the phone disconnects. Its event stream is followed from the server, resuming with `last_seq`. After a restart of stupid projects, a run in progress is no longer followed, but its messages are stored. A turn started elsewhere, such as from Telegram, shows once it's stored.
+- Hermes' conversations are in `GET /api/sessions` (agent `hermes`, project `Hermes`, no path): those from Telegram, webhooks, the CLI and the API, but not its scheduled jobs, up to 200 of each.
+- `/api/state` reports `host.agents`: `claude`, `opencode` and `hermes`, as installed. macOS and Windows always report the first two.
+- Linux: `platform_linux.go`, installed by `scripts/deploy-linux.sh` as the systemd service `stupid-projects` with a 128 MB memory limit. It logs to the journal. OpenCode's projects aren't listed there. Tested on a Raspberry Pi 3.
+- `tailscale serve` may use any HTTPS port; 443 is preferred when several proxy to the app. Passkeys check the origin with its port.
+- Tested 2026-12-10 against Hermes on the Pi: a new chat with a terminal command, stopping a turn, and paging a Telegram conversation. Permission requests and steering are only tested against a fake.

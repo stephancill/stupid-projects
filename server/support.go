@@ -18,6 +18,10 @@ var logMutex sync.Mutex
 func logEvent(message string) {
 	logMutex.Lock()
 	defer logMutex.Unlock()
+	if logFile() == "" {
+		fmt.Fprintln(os.Stderr, message)
+		return
+	}
 	_ = os.MkdirAll(filepath.Dir(logFile()), 0o755)
 	file, err := os.OpenFile(logFile(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {

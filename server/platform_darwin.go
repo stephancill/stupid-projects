@@ -116,3 +116,7 @@ func runApp() {
 	}
 	select {}
 }
+
+// Both are assumed, so that a missing one shows as an error.
+func claudeInstalled() bool   { return true }
+func openCodeInstalled() bool { return true }

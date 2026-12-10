@@ -94,7 +94,7 @@ type registration struct {
 
 // register checks a `navigator.credentials.create` result and stores the passkey. It returns an error message,
 // or "".
-func (s *passkeyStore) register(body []byte, rpID string) string {
+func (s *passkeyStore) register(body []byte, rpID, origin string) string {
 	var r registration
 	if json.Unmarshal(body, &r) != nil || r.ID == "" || len(r.ID) > 1024 {
 		return "Expected {id, clientDataJSON, authenticatorData, publicKey, publicKeyAlgorithm}"
@@ -108,7 +108,7 @@ func (s *passkeyStore) register(body []byte, rpID string) string {
 	if r.PublicKeyAlgorithm != -7 {
 		return "Only ES256 passkeys are supported"
 	}
-	if message := s.checkClientData(clientData, "webauthn.create", rpID); message != "" {
+	if message := s.checkClientData(clientData, "webauthn.create", rpID, origin); message != "" {
 		return message
 	}
 	if message := checkAuthenticatorData(authenticatorData, rpID); message != "" {
@@ -149,7 +149,7 @@ type assertion struct {
 
 // verify checks a `navigator.credentials.get` result against the stored passkeys. It returns an error message,
 // or "". The signature counter is ignored.
-func (s *passkeyStore) verify(body []byte, rpID string) string {
+func (s *passkeyStore) verify(body []byte, rpID, origin string) string {
 	var a assertion
 	if json.Unmarshal(body, &a) != nil || a.ID == "" {
 		return "Expected {id, clientDataJSON, authenticatorData, signature}"
@@ -172,7 +172,7 @@ func (s *passkeyStore) verify(body []byte, rpID string) string {
 	if key == nil {
 		return "Unknown passkey"
 	}
-	if message := s.checkClientData(clientData, "webauthn.get", rpID); message != "" {
+	if message := s.checkClientData(clientData, "webauthn.get", rpID, origin); message != "" {
 		return message
 	}
 	if message := checkAuthenticatorData(authenticatorData, rpID); message != "" {
@@ -189,7 +189,7 @@ func (s *passkeyStore) verify(body []byte, rpID string) string {
 
 // checkClientData checks the type, a challenge this server issued for that type and RP ID (used up here), and
 // the origin.
-func (s *passkeyStore) checkClientData(clientDataJSON []byte, kind, rpID string) string {
+func (s *passkeyStore) checkClientData(clientDataJSON []byte, kind, rpID, origin string) string {
 	var clientData struct {
 		Type      string `json:"type"`
 		Challenge string `json:"challenge"`
@@ -208,7 +208,7 @@ func (s *passkeyStore) checkClientData(clientDataJSON []byte, kind, rpID string)
 	if !found || issued.expires.Before(time.Now()) || issued.kind != kind || issued.rpID != rpID {
 		return "Unknown or expired challenge, try again"
 	}
-	if clientData.Origin != "https://"+rpID {
+	if clientData.Origin != origin {
 		return "Wrong origin"
 	}
 	return ""

@@ -41,6 +41,8 @@ type server struct {
 	password     string
 	sessionToken string // HMAC of a fixed label keyed by the password: survives restarts, changes with the password
 	passkeys     *passkeyStore
+	hermes       *hermesChats
+	chats        map[string]chatAdapter // by agent
 
 	mu           sync.Mutex
 	streams      map[chan []byte]bool
@@ -62,7 +64,10 @@ type remoteURLLookup struct {
 func newServer(password string) *server {
 	mac := hmac.New(sha256.New, []byte(password))
 	mac.Write([]byte("stupid-projects-session"))
+	hermes := newHermesChats(hermesEndpoint)
 	return &server{
+		hermes:       hermes,
+		chats:        map[string]chatAdapter{"hermes": hermes},
 		password:     password,
 		sessionToken: hex.EncodeToString(mac.Sum(nil)),
 		passkeys:     newPasskeyStore(),
@@ -233,6 +238,10 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 	s.lastActivity = time.Now()
 	s.mu.Unlock()
 
+	if strings.HasPrefix(r.URL.Path, "/api/chats/") {
+		s.chat(w, r, body)
+		return
+	}
 	switch route {
 	case "GET /":
 		html(w, appHTML)
@@ -277,7 +286,7 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 			text(w, http.StatusBadRequest, passkeysNeedHTTPS())
 			return
 		}
-		if message := s.passkeys.register(body, rpID); message != "" {
+		if message := s.passkeys.register(body, rpID, "https://"+strings.ToLower(r.Host)); message != "" {
 			logEvent("web passkey registration failed error=" + message)
 			text(w, http.StatusBadRequest, message)
 			return
@@ -407,7 +416,7 @@ func (s *server) passkeyLogin(w http.ResponseWriter, r *http.Request, body []byt
 		text(w, http.StatusBadRequest, passkeysNeedHTTPS())
 		return
 	}
-	if message := s.passkeys.verify(body, rpID); message != "" {
+	if message := s.passkeys.verify(body, rpID, "https://"+strings.ToLower(r.Host)); message != "" {
 		logEvent("web passkey login failed error=" + message)
 		time.Sleep(time.Second)
 		text(w, http.StatusUnauthorized, message)
@@ -611,11 +620,25 @@ func (s *server) loadState() []byte {
 		projects = append(projects, p.jsonRow())
 	}
 	host := map[string]any{"name": hostName(), "platform": platformName}
+	agents := []string{}
+	if claudeInstalled() {
+		agents = append(agents, "claude")
+	}
+	if openCodeInstalled() {
+		agents = append(agents, "opencode")
+	}
+	if s.hermes.available() {
+		agents = append(agents, "hermes")
+	}
+	host["agents"] = agents
 	if macs := localWakeMACs(); len(macs) > 0 {
 		host["wakeMACs"] = macs
 	}
 	state := map[string]any{"host": host, "projects": projects}
-	result := runClaude([]string{"agents", "--json"}, "")
+	result := commandResult{output: "[]"}
+	if claudeInstalled() {
+		result = runClaude([]string{"agents", "--json"}, "")
+	}
 	var sessions []map[string]any
 	decoder := json.NewDecoder(strings.NewReader(result.output))
 	decoder.UseNumber()

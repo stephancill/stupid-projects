@@ -230,3 +230,7 @@ func goString(pointer uintptr) string {
 	}
 	return string(unsafe.Slice((*byte)(unsafe.Pointer(pointer)), length))
 }
+
+// Both are assumed, so that a missing one shows as an error.
+func claudeInstalled() bool   { return true }
+func openCodeInstalled() bool { return true }

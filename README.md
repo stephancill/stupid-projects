@@ -80,6 +80,24 @@ scripts/deploy-windows.sh user@windows-pc
 
 This builds `%LOCALAPPDATA%\StupidProjects\app\StupidProjects.exe`, `%LOCALAPPDATA%\StupidProjects\app`, opens TCP 7447 to Tailscale addresses in Windows Firewall, runs `tailscale serve` for HTTPS, and registers a scheduled task that starts it at logon and restarts it if it exits. The password is in `%APPDATA%\StupidProjects\web-password` (or use `Copy Web App Password` in the tray menu until a passkey is registered). New projects go into `%USERPROFILE%\environments\personal`. Run `claude` there once and accept the trust prompt. While it is in use, or Claude sessions are running, the app keeps Windows from sleeping.
 
+## Linux and Hermes
+
+On Linux the Go server runs on its own as a systemd service. From a computer with Go that can SSH into it as a user with passwordless sudo:
+
+```sh
+scripts/deploy-linux.sh user@linux-pc [https-port]
+```
+
+This also runs `tailscale serve` on the HTTPS port (443 unless given, for example `10000` when something else has 443). The password is in `~/.local/share/stupid-projects/web-password` until a passkey is registered.
+
+If [Hermes Agent](https://github.com/NousResearch/hermes-agent) runs there, stupid agent can chat with it. Turn on Hermes' API server by adding this to `~/.hermes/.env` and restarting its gateway:
+
+```sh
+API_SERVER_ENABLED=true
+API_SERVER_HOST=127.0.0.1
+API_SERVER_KEY=<a long random string>
+```
+
 ## Connections and Wake-on-LAN
 
 The web app can show other stupid projects instances next to its own. Under `Add connection`, enter the other computer's Tailscale name (for example `my-pc`). Its web app opens in a popup, where you sign in and approve the connection. Both computers need `tailscale serve` set up. The connection is saved in your browser, and its sessions and projects are listed whenever it is online. When a connected Windows PC is asleep, `Wake` asks the computer serving the page to send a Wake-on-LAN packet on its local network. That computer must be on the same LAN, and the PC's network adapter must allow Wake-on-LAN.

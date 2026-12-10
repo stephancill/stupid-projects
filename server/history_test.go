@@ -44,7 +44,7 @@ func TestHistoryPages(t *testing.T) {
 		seen := map[string]bool{}
 		cursor, last := "", int64(1<<62)
 		for pages := 0; ; pages++ {
-			page, next, err := history(path, cursor, 3)
+			page, next, err := history(path, cursor, 3, nil)
 			if err != nil || pages > 5 {
 				t.Fatalf("path %q: error %v after %d pages", path, err, pages)
 			}
@@ -63,7 +63,7 @@ func TestHistoryPages(t *testing.T) {
 			t.Errorf("path %q: %d sessions, want %d", path, len(seen), want)
 		}
 	}
-	if _, _, err := history("", "../x", 3); err == nil {
+	if _, _, err := history("", "../x", 3, nil); err == nil {
 		t.Error("an invalid cursor was accepted")
 	}
 }

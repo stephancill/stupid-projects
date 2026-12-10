@@ -52,7 +52,7 @@ func httpsURL() string {
 }
 
 // tailscaleHTTPSURL is the address `tailscale serve` gives this app, from `tailscale serve status --json`: the
-// web handler on port 443 that proxies `/` to the app's port. Rechecked at most once a minute until found, so
+// web handler that proxies `/` to the app's port. Rechecked at most once a minute until found, so
 // `tailscale serve` set up later is picked up.
 func tailscaleHTTPSURL() string {
 	httpsURLMu.Lock()
@@ -81,10 +81,13 @@ func tailscaleHTTPSURL() string {
 	}
 	targets := map[string]bool{fmt.Sprintf("http://127.0.0.1:%d", port): true, fmt.Sprintf("http://localhost:%d", port): true}
 	for hostPort, web := range status.Web {
-		if strings.HasSuffix(hostPort, ":443") && targets[strings.TrimRight(web.Handlers["/"].Proxy, "/")] {
+		// Port 443 when it's there, else another, such as where something else on this computer has 443.
+		if targets[strings.TrimRight(web.Handlers["/"].Proxy, "/")] && (httpsURLCached == "" || strings.HasSuffix(hostPort, ":443")) {
 			httpsURLCached = "https://" + strings.TrimSuffix(hostPort, ":443")
-			logEvent("tailscale serve url=" + httpsURLCached)
 		}
+	}
+	if httpsURLCached != "" {
+		logEvent("tailscale serve url=" + httpsURLCached)
 	}
 	return httpsURLCached
 }

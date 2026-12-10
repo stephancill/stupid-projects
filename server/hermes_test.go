@@ -1,0 +1,181 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeHermes answers like Hermes' API server. Lines sent to events are the run's event stream.
+func fakeHermes(t *testing.T, events chan string) (*hermesChats, chan string) {
+	calls := make(chan string, 100)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		call := r.Method + " " + r.URL.Path
+		if r.Method == http.MethodPost {
+			calls <- fmt.Sprint(call, " ", body)
+		}
+		switch {
+		case call == "GET /v1/runs/run_1/events":
+			w.(http.Flusher).Flush()
+			for event := range events {
+				fmt.Fprintf(w, "id: 1\ndata: %s\n\n", event)
+				w.(http.Flusher).Flush()
+			}
+		case call == "GET /v1/runs/run_1":
+			fmt.Fprint(w, `{"status":"running"}`)
+		case call == "POST /v1/runs":
+			fmt.Fprint(w, `{"run_id":"run_1"}`)
+		case call == "POST /api/sessions":
+			fmt.Fprint(w, `{"session":{"id":"new"}}`)
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			fmt.Fprint(w, `{"data":[
+				{"id":1,"role":"user","content":"hello","timestamp":1.5},
+				{"id":2,"role":"assistant","content":"looking","tool_calls":[{"id":"c1","function":{"name":"terminal","arguments":"{\"command\":\"ls -la\"}"}},{"id":"c2","function":{"name":"read_file","arguments":"{\"path\":\"cut off"}}],"timestamp":2},
+				{"id":3,"role":"tool","tool_call_id":"c1","content":"{\"output\":\"nope\",\"exit_code\":1}","timestamp":3},
+				{"id":4,"role":"session_meta","content":null,"timestamp":3},
+				{"id":5,"role":"user","content":"internal","display_kind":"internal_notification","timestamp":3},
+				{"id":6,"role":"assistant","content":[{"type":"text","text":"done"}],"timestamp":4}]}`)
+		case call == "GET /api/sessions":
+			fmt.Fprint(w, `{"data":[]}`)
+		case call == "POST /v1/runs/run_1/stop", call == "POST /v1/runs/run_1/approval", call == "POST /v1/runs/run_1/steer":
+			fmt.Fprint(w, `{}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return newHermesChats(func() (string, string) { return server.URL, "key" }), calls
+}
+
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); !done(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for " + what)
+		}
+	}
+}
+
+func TestHermesMessages(t *testing.T) {
+	hermes, _ := fakeHermes(t, nil)
+	entries, next, err := hermes.messages("s", "")
+	if err != nil || next != "" {
+		t.Fatal(err, next)
+	}
+	got := ""
+	for _, entry := range entries {
+		got += entry.Kind + ":" + entry.Text
+		for _, step := range entry.Steps {
+			got += "[" + step.Title + " " + step.State + " " + step.Detail + "]"
+		}
+		got += "\n"
+	}
+	want := "user:hello\nagent:looking\nsteps:[Run ls -la failed nope][Read done ]\nagent:done\n"
+	if got != want {
+		t.Errorf("got\n%swant\n%s", got, want)
+	}
+	if entries[1].Order >= entries[2].Order || entries[0].At != 1500 {
+		t.Errorf("order or time: %+v", entries)
+	}
+	if _, _, err := hermes.messages("s", "-1"); err == nil {
+		t.Error("a bad cursor was accepted")
+	}
+}
+
+func TestHermesTurn(t *testing.T) {
+	events := make(chan string)
+	hermes, calls := fakeHermes(t, events)
+	if err := hermes.stop("new"); err == nil {
+		t.Error("stopped a session that isn't running")
+	}
+	id, sent, err := hermes.send("", "hi")
+	if err != nil || id != "new" || sent.Text != "hi" || sent.Order < liveOrder {
+		t.Fatal(id, sent, err)
+	}
+	for _, want := range []string{"POST /api/sessions map[]", "POST /v1/runs map[input:hi session_id:new]"} {
+		if call := <-calls; call != want {
+			t.Errorf("call %q, want %q", call, want)
+		}
+	}
+	// The turn's own messages stay out of the stored ones until it ends.
+	hermes.runs[id].after = 2
+	if entries, _, _ := hermes.messages(id, ""); len(entries) != 3 {
+		t.Errorf("%d stored rows during a turn, want 3", len(entries))
+	}
+	changes, unsubscribe := hermes.subscribe(id)
+	defer unsubscribe()
+	for _, event := range []string{
+		`{"event":"message.delta","delta":"Let me "}`, `{"event":"message.delta","delta":"look."}`,
+		`{"event":"tool.started","tool":"terminal","preview":"ls"}`, `{"event":"tool.completed","tool":"terminal","preview":"out","error":true}`,
+		`{"event":"message.delta","delta":"Done."}`,
+		`{"event":"approval.request","request_id":"r1","description":"Deletes files","command":"rm x","choices":["once","deny"]}`,
+	} {
+		events <- event
+	}
+	waitFor(t, "the request", func() bool { return hermes.state(id).Status == "waiting" })
+	<-changes
+	state := hermes.state(id)
+	if len(state.Entries) != 4 || state.Entries[1].Text != "Let me look." || state.Entries[2].Steps[0].State != "failed" || state.Entries[3].Text != "Done." {
+		t.Errorf("rows %+v", state.Entries)
+	}
+	if state.Request.ID != "r1" || state.Request.Detail != "rm x" || len(state.Request.Choices) != 2 {
+		t.Errorf("request %+v", state.Request)
+	}
+	if err := hermes.answer(id, "r1", "once"); err != nil {
+		t.Error(err)
+	}
+	if call := <-calls; call != "POST /v1/runs/run_1/approval map[choice:once request_id:r1]" {
+		t.Error(call)
+	}
+	events <- `{"event":"approval.responded"}`
+	waitFor(t, "the answer", func() bool { return hermes.state(id).Status == "running" })
+	if _, _, err := hermes.send(id, "more"); err != nil {
+		t.Error(err)
+	}
+	if call := <-calls; call != "POST /v1/runs/run_1/steer map[input:more]" {
+		t.Error(call)
+	}
+	events <- `{"event":"run.failed","error":"no credit"}`
+	waitFor(t, "the end", func() bool { return hermes.state(id).Status == "idle" })
+	if state := hermes.state(id); state.Error != "no credit" || len(state.Entries) != 0 || state.Turn != "run_1-ended" {
+		t.Errorf("after the end %+v", state)
+	}
+	close(events)
+}
+
+func TestChatRoutes(t *testing.T) {
+	hermes, _ := fakeHermes(t, nil)
+	s := newServer("password")
+	s.chats = map[string]chatAdapter{"hermes": hermes}
+	for target, want := range map[string]int{
+		"/api/chats/hermes/messages?id=s": 200, "/api/chats/hermes/messages?id=../x": 400, "/api/chats/hermes/messages": 400,
+		"/api/chats/other/messages?id=s": 404, "/api/chats/hermes/else?id=s": 404,
+	} {
+		for _, token := range []string{"", s.sessionToken} {
+			request := httptest.NewRequest(http.MethodGet, target, nil)
+			request.Host = "localhost"
+			if token != "" {
+				request.Header.Set("Authorization", "Bearer "+token)
+			}
+			recorder := httptest.NewRecorder()
+			s.handle(recorder, request)
+			expected := want
+			if token == "" {
+				expected = http.StatusUnauthorized
+			}
+			if recorder.Code != expected {
+				t.Errorf("%s token=%t: %d, want %d", target, token != "", recorder.Code, expected)
+			}
+		}
+	}
+}
