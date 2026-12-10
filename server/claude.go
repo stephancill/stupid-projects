@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +33,9 @@ type claudeChats struct {
 	processMu sync.Mutex
 	processes map[string]*claudeProcess
 	paths     map[string]string // transcripts, by session
+
+	imagesMu sync.Mutex
+	images   map[string][]byte // of turns in progress, by file id
 }
 
 type claudeAgent struct {
@@ -83,6 +88,7 @@ func newClaudeChats() *claudeChats {
 		idleAfter: 10 * time.Minute,
 		processes: map[string]*claudeProcess{},
 		paths:     map[string]string{},
+		images:    map[string][]byte{},
 	}
 	c.close = closeClaudeAgent
 	return c
@@ -480,6 +486,7 @@ func (c *claudeChats) beginTurn(process *claudeProcess) {
 		return
 	}
 	turnID := newUUID()
+	c.dropImages(process.id)
 	process.turn = &chatTurn{id: turnID, after: c.transcriptSize(process.id), state: chatState{Status: "running", Turn: turnID}}
 	process.streaming, process.stopping, process.requests = false, false, nil
 	c.turns[process.id] = process.turn
@@ -596,6 +603,11 @@ func (c *claudeChats) handle(process *claudeProcess, message claudeOutput) {
 						}
 					}
 				}
+				if files := c.keepImages(process.id, block); len(files) > 0 {
+					n := len(turn.state.Entries)
+					row := chatEntry{ID: fmt.Sprintf("live-%s-%d", turn.id, n), Order: liveOrder + int64(n), At: time.Now().UnixMilli()}
+					turn.state.Entries = addFiles(turn.state.Entries, row, files...)
+				}
 			}
 		})
 	case "control_request":
@@ -623,6 +635,60 @@ func (c *claudeChats) handle(process *claudeProcess, message claudeOutput) {
 		c.finish(process.id, turn, failure)
 		process.idle.Reset(c.idleAfter)
 	}
+}
+
+// keepImages keeps a tool's images until they can be read from the transcript.
+func (c *claudeChats) keepImages(id string, result claudeBlock) []chatFile {
+	var files []chatFile
+	for _, block := range claudeBlocks(result.Content) {
+		if block.Type != "image" || block.Source.Type != "base64" {
+			continue
+		}
+		data, err := base64.StdEncoding.DecodeString(block.Source.Data)
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		name := imageName(block.Source.Kind)
+		file := chatFile{ID: "cv-" + id + "-" + newUUID() + "/" + name, Name: name}
+		c.imagesMu.Lock()
+		c.images[file.ID] = data
+		c.imagesMu.Unlock()
+		files = append(files, file)
+	}
+	return files
+}
+
+func (c *claudeChats) dropImages(id string) {
+	c.imagesMu.Lock()
+	defer c.imagesMu.Unlock()
+	for file := range c.images {
+		if strings.HasPrefix(file, "cv-"+id+"-") {
+			delete(c.images, file)
+		}
+	}
+}
+
+var claudeImagePattern = regexp.MustCompile(`^cl-([0-9a-f_]{36})-(\d{1,15})-(\d{1,4})-(\d{1,4})/[^/]+$`)
+
+func (c *claudeChats) file(id string) ([]byte, error) {
+	c.imagesMu.Lock()
+	data, found := c.images[id]
+	c.imagesMu.Unlock()
+	if found {
+		return data, nil
+	}
+	match := claudeImagePattern.FindStringSubmatch(id)
+	if match == nil {
+		return nil, errNoFile
+	}
+	path := c.transcript(strings.ReplaceAll(match[1], "_", "-"))
+	if path == "" {
+		return nil, errNoFile
+	}
+	offset, _ := strconv.ParseInt(match[2], 10, 64)
+	i, _ := strconv.Atoi(match[3])
+	j, _ := strconv.Atoi(match[4])
+	return readClaudeImage(path, offset, i, j)
 }
 
 // update changes the turn, starting one when Claude Code goes on by itself, such as when something it left running

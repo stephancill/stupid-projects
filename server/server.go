@@ -70,7 +70,7 @@ func newServer(password string) *server {
 	return &server{
 		hermes:       hermes,
 		claude:       claude,
-		chats:        map[string]chatAdapter{"hermes": hermes, "claude": claude},
+		chats:        map[string]chatAdapter{"hermes": hermes, "claude": claude, "opencode": newOpenCodeChats()},
 		password:     password,
 		sessionToken: hex.EncodeToString(mac.Sum(nil)),
 		passkeys:     newPasskeyStore(),

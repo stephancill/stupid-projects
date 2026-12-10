@@ -296,3 +296,12 @@
 - `/api/state` and `/events` list the sessions at work in `working`: `{ id, status, doing }`, with the ids of `GET /api/sessions`, `status` `running` or `waiting` (on the user), and `doing` the latest step or words of the turn, or empty. `server/working.go` takes them from `claude agents` (`busy` or `waiting`; a stopped background session's `state` doesn't count) and OpenCode's running sessions. A Claude Code session's `doing` is read from the last 256 KB of its transcript. Turns run by this server replace those, since they also know of permission requests. OpenCode's have no `doing`, and Hermes turns started elsewhere aren't listed.
 - The first stream to open gets the last state without `working`, since it may be old.
 - stupid agent's chat list shows it.
+
+## 2026-12-11 (OpenCode chats, images in chats)
+
+- `/api/chats/opencode/…` reads and continues OpenCode sessions (`server/opencode_chat.go`) through its background service's HTTP API. While a client watches a session, its newest messages, whether it's active, and its permission requests and forms are asked for every 0.7 seconds while it runs and every 3 otherwise; the service's own event stream may drop events. Messages after the last `idle` message are the turn in progress, and `messages` leaves them out until it ends. Rows are ordered by their message's time, and keep their ids and places when the turn ends. A form with one field of options can be answered; others only skipped.
+- Images show in chats as `agent` rows with `files` and no text. An adapter with files of its own implements `fileAdapter` (`server/chat_files.go`), which `GET files` asks when the id isn't an upload's:
+  - Claude Code: images in tool results and messages are read from the transcript, by line offset and block. Those of a turn in progress are kept in memory until the next one starts.
+  - OpenCode: images in tool results and messages are fetched from its message.
+  - Hermes: images its tool calls name by absolute path, and files it sends with `MEDIA:<path>` (which is taken out of the text). Only files that were in a row can be fetched, by a hash of their path, up to 25 MB.
+- Checked against real Claude Code transcripts and a real OpenCode session reading an image. Permission requests and forms are only tested against a fake.

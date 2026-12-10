@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ type hermesChats struct {
 	endpoint func() (string, string)
 
 	chatHub
+	files diskFiles
 
 	listMu   sync.Mutex
 	listed   []pastSession
@@ -242,11 +244,11 @@ func (h *hermesChats) messages(id, cursor string) ([]chatEntry, string, error) {
 		messages = kept
 	}
 	h.mu.Unlock()
-	return hermesEntries(messages), next, nil
+	return h.entries(messages), next, nil
 }
 
 // hermesEntries turns Hermes' messages into rows: what was said, and the tool calls between.
-func hermesEntries(messages []hermesMessage) []chatEntry {
+func (h *hermesChats) entries(messages []hermesMessage) []chatEntry {
 	results := map[string]string{}
 	for _, message := range messages {
 		if message.Role == "tool" {
@@ -278,7 +280,13 @@ func hermesEntries(messages []hermesMessage) []chatEntry {
 			if said != "" && kind == "failed_turn" {
 				entry(0, "notice", said, nil)
 			} else if said != "" {
-				entry(0, "agent", said, nil)
+				said, files := h.deliverables(said)
+				if said != "" {
+					entry(0, "agent", said, nil)
+				}
+				if len(files) > 0 {
+					entries = addFiles(entries, chatEntry{ID: fmt.Sprintf("m%d-f", message.ID), Order: message.ID * 2, At: at}, files...)
+				}
 			}
 			if steps := hermesSteps(message.ToolCalls, results); len(steps) > 0 {
 				// Calls with nothing said between are one row.
@@ -287,13 +295,57 @@ func hermesEntries(messages []hermesMessage) []chatEntry {
 				} else {
 					entry(1, "steps", "", steps)
 				}
+				if files := h.images(message.ToolCalls); len(files) > 0 {
+					entries = addFiles(entries, chatEntry{ID: fmt.Sprintf("m%d-i", message.ID), Order: message.ID*2 + 1, At: at}, files...)
+				}
 			}
 		}
 	}
 	return entries
 }
 
-func hermesSteps(calls json.RawMessage, results map[string]string) []chatStep {
+// images are the images tool calls look at.
+func (h *hermesChats) images(calls json.RawMessage) []chatFile {
+	var files []chatFile
+	for _, call := range hermesCalls(calls) {
+		for _, value := range call.arguments {
+			path, _ := value.(string)
+			if uploadImageType(path) == "" {
+				continue
+			}
+			if file, found := h.files.add(strings.TrimPrefix(path, "file://")); found {
+				files = append(files, file)
+			}
+		}
+	}
+	return files
+}
+
+// hermesMedia is how Hermes sends a file with a reply.
+var hermesMedia = regexp.MustCompile("[`\"']?MEDIA:\\s*(/[^\\s`\"']+)[`\"']?")
+
+// deliverables takes the files out of a reply.
+func (h *hermesChats) deliverables(said string) (string, []chatFile) {
+	var files []chatFile
+	said = hermesMedia.ReplaceAllStringFunc(said, func(media string) string {
+		file, found := h.files.add(hermesMedia.FindStringSubmatch(media)[1])
+		if !found {
+			return media
+		}
+		files = append(files, file)
+		return ""
+	})
+	return strings.TrimSpace(said), files
+}
+
+func (h *hermesChats) file(id string) ([]byte, error) { return h.files.read(id) }
+
+type hermesCall struct {
+	id, callID, name string
+	arguments        map[string]any
+}
+
+func hermesCalls(calls json.RawMessage) []hermesCall {
 	// Older messages hold the list as a string.
 	var encoded string
 	if json.Unmarshal(calls, &encoded) == nil {
@@ -310,7 +362,7 @@ func hermesSteps(calls json.RawMessage, results map[string]string) []chatStep {
 	if json.Unmarshal(calls, &list) != nil {
 		return nil
 	}
-	var steps []chatStep
+	var found []hermesCall
 	for _, call := range list {
 		arguments := map[string]any{}
 		raw := call.Function.Arguments
@@ -318,11 +370,19 @@ func hermesSteps(calls json.RawMessage, results map[string]string) []chatStep {
 			raw = json.RawMessage(encoded)
 		}
 		_ = json.Unmarshal(raw, &arguments)
-		result, found := results[call.ID]
+		found = append(found, hermesCall{call.ID, call.CallID, call.Function.Name, arguments})
+	}
+	return found
+}
+
+func hermesSteps(calls json.RawMessage, results map[string]string) []chatStep {
+	var steps []chatStep
+	for _, call := range hermesCalls(calls) {
+		result, found := results[call.id]
 		if !found {
-			result = results[call.CallID]
+			result = results[call.callID]
 		}
-		step := chatStep{Title: hermesToolTitle(call.Function.Name, hermesToolSubject(arguments)), Detail: hermesResult(result), State: "done"}
+		step := chatStep{Title: hermesToolTitle(call.name, hermesToolSubject(call.arguments)), Detail: hermesResult(result), State: "done"}
 		var outcome struct {
 			Error    any  `json:"error"`
 			ExitCode *int `json:"exit_code"`

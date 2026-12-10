@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -23,6 +27,11 @@ type claudeBlock struct {
 	ToolUseID string          `json:"tool_use_id"`
 	Content   json.RawMessage `json:"content"`
 	IsError   bool            `json:"is_error"`
+	Source    struct {
+		Type string `json:"type"`
+		Kind string `json:"media_type"`
+		Data string `json:"data"`
+	} `json:"source"`
 }
 
 // claudeBlocks is a message's content, which is a string when it's only text.
@@ -96,7 +105,7 @@ func claudeTranscriptPage(path, cursor string, end int64) ([]chatEntry, string, 
 				continue
 			}
 		}
-		entries := claudeEntries(data[first:], start+int64(first))
+		entries := claudeEntries(strings.TrimSuffix(filepath.Base(path), ".jsonl"), data[first:], start+int64(first))
 		if start == 0 {
 			return entries, "", nil
 		}
@@ -110,10 +119,10 @@ func claudeTranscriptPage(path, cursor string, end int64) ([]chatEntry, string, 
 var claudeTags = regexp.MustCompile(`^<(command-|local-command|task-notification|system-reminder|bash-|teammate-message|cross-session|user-memory|ide_)`)
 
 // claudeAdded is what Claude Code adds inside the user's own messages.
-var claudeAdded = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>|</?pasted_content[^>]*>`)
+var claudeAdded = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>|</?pasted_content[^>]*>|\[Image: source: [^\]\n]*\]|\[Image #\d+\]`)
 
 // claudeEntries turns transcript lines into rows. Offset is where the data is in the file.
-func claudeEntries(data []byte, offset int64) []chatEntry {
+func claudeEntries(session string, data []byte, offset int64) []chatEntry {
 	type result struct {
 		text   string
 		failed bool
@@ -153,11 +162,21 @@ func claudeEntries(data []byte, offset int64) []chatEntry {
 			continue
 		}
 		var said []string
-		images := 0
-		for _, block := range claudeBlocks(entry.Message.Content) {
+		var images []chatFile
+		for i, block := range claudeBlocks(entry.Message.Content) {
 			switch {
 			case block.Type == "tool_result":
 				results[block.ToolUseID] = result{limitRunes(messageText(block.Content), 2000), block.IsError}
+				for j, shown := range claudeBlocks(block.Content) {
+					if shown.Type == "image" && shown.Source.Type == "base64" {
+						file := claudeImage(session, at, i, j, shown)
+						before := len(entries)
+						row := chatEntry{ID: fmt.Sprintf("l%d-%d", at, part), Order: at*8 + min(part, 7), At: written.UnixMilli()}
+						if entries = addFiles(entries, row, file); len(entries) > before {
+							part++
+						}
+					}
+				}
 			case entry.Type == "assistant" && block.Type == "text" && strings.TrimSpace(block.Text) != "":
 				kind := "agent"
 				if entry.IsAPIError {
@@ -174,10 +193,12 @@ func claudeEntries(data []byte, offset int64) []chatEntry {
 			case entry.Type == "user" && !entry.IsMeta && block.Type == "text":
 				said = append(said, block.Text)
 			case entry.Type == "user" && !entry.IsMeta && block.Type == "image":
-				images++
+				if block.Source.Type == "base64" {
+					images = append(images, claudeImage(session, at, i, -1, block))
+				}
 			}
 		}
-		if len(said) == 0 && images == 0 {
+		if len(said) == 0 && len(images) == 0 {
 			continue
 		}
 		text := strings.TrimSpace(claudeAdded.ReplaceAllString(strings.Join(said, "\n"), ""))
@@ -189,11 +210,12 @@ func claudeEntries(data []byte, offset int64) []chatEntry {
 			continue
 		}
 		text, files := splitUploads(text)
+		// An upload is also in the message as an image.
+		if len(files) == 0 {
+			files = images
+		}
 		if text == "" && len(files) == 0 {
-			if images == 0 {
-				continue
-			}
-			text = "Image"
+			continue
 		}
 		add("user", text).Files = files
 	}
@@ -207,6 +229,47 @@ func claudeEntries(data []byte, offset int64) []chatEntry {
 		}
 	}
 	return entries
+}
+
+// claudeImage is an image in a transcript: in the line at the offset, the jth of its ith block, or that block itself
+// when j is negative.
+func claudeImage(session string, offset int64, i, j int, block claudeBlock) chatFile {
+	name := imageName(block.Source.Kind)
+	return chatFile{ID: fmt.Sprintf("cl-%s-%d-%d-%d/%s", strings.ReplaceAll(session, "-", "_"), offset, i, j+1, name), Name: name}
+}
+
+// readClaudeImage reads an image claudeImage named.
+func readClaudeImage(path string, offset int64, i, j int) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, errNoFile
+	}
+	defer file.Close()
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		return nil, errNoFile
+	}
+	line, err := bufio.NewReaderSize(io.LimitReader(file, 2*maxUpload), 1<<20).ReadBytes('\n')
+	var entry claudeLine
+	if err != nil && err != io.EOF || json.Unmarshal(line, &entry) != nil {
+		return nil, errNoFile
+	}
+	blocks := claudeBlocks(entry.Message.Content)
+	if i < 0 || i >= len(blocks) {
+		return nil, errNoFile
+	}
+	block := blocks[i]
+	if j > 0 {
+		inner := claudeBlocks(block.Content)
+		if j > len(inner) {
+			return nil, errNoFile
+		}
+		block = inner[j-1]
+	}
+	data, err := base64.StdEncoding.DecodeString(block.Source.Data)
+	if err != nil || len(data) == 0 {
+		return nil, errNoFile
+	}
+	return data, nil
 }
 
 // claudeToolTitle says what a tool call does.

@@ -3,7 +3,9 @@ package main
 import (
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // workingSession is a session busy with a turn, or waiting on the user in one.
@@ -100,5 +102,5 @@ func claudeDoing(path string) string {
 	if err != nil {
 		return ""
 	}
-	return doing(claudeEntries(data, start))
+	return doing(claudeEntries(strings.TrimSuffix(filepath.Base(path), ".jsonl"), data, start))
 }

@@ -92,7 +92,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 		receiveUpload(w, r)
 		return
 	case "GET files":
-		sendUpload(w, r)
+		sendChatFile(w, r, adapter)
 		return
 	}
 	query := r.URL.Query()
@@ -149,7 +149,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 			files = append(files, chatFile{ID: id, Name: filepath.Base(path)})
 		}
 		sending := chatMessage{id: id, text: message, files: files, takeOver: request.TakeOver}
-		if isNew && agent == "claude" {
+		if isNew && agent != "hermes" {
 			var err error
 			if sending.folder, err = sessionFolder(request.Path, request.Name); err != nil {
 				chatFailure(w, err)

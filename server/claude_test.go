@@ -43,7 +43,7 @@ func fakeClaude() {
 			say(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"rm x"}}]}}`)
 			say(`{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"},"tool_use_id":"t1","permission_suggestions":[{"type":"addRules","rules":[],"destination":"localSettings"},{"type":"setMode","mode":"acceptEdits"}]}}`)
 		case strings.Contains(line, `"request_id":"r1"`):
-			say(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"gone","is_error":false}]}}`)
+			say(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"gone"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"cG5n"}}],"is_error":false}]}}`)
 			say(`{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Color?","options":[{"label":"Red"},{"label":"Blue"}]},{"question":"Size?","options":[{"label":"Big"}]}]}}}`)
 		case strings.Contains(line, `"request_id":"r2"`):
 			answer, _ := json.Marshal(line)
@@ -105,6 +105,13 @@ func TestClaudeTurn(t *testing.T) {
 	waitFor(t, "a question", func() bool { r := c.state(id).Request; return r != nil && r.Title == "Color?" })
 	if step := c.state(id).Entries[2].Steps[0]; step.State != "done" || step.Detail != "gone" {
 		t.Errorf("step %+v", step)
+	}
+	shown := c.state(id).Entries[3]
+	if shown.Kind != "agent" || len(shown.Files) != 1 {
+		t.Fatalf("image %+v", shown)
+	}
+	if data, err := c.file(shown.Files[0].ID); err != nil || string(data) != "png" {
+		t.Error(string(data), err)
 	}
 	if err := c.answer(id, c.state(id).Request.ID, "Blue"); err != nil {
 		t.Fatal(err)
@@ -200,7 +207,7 @@ func TestClaudeTranscript(t *testing.T) {
 		`{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}`,
 		`{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}`,
 		`{"type":"user","isCompactSummary":true,"message":{"content":"summary"}}`,
-		`{"type":"user","message":{"content":[{"type":"image","source":{}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"text","text":"see [Image #1]"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"anBlZw=="}}]}}`,
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"cut o`,
 	}
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
@@ -218,7 +225,7 @@ func TestClaudeTranscript(t *testing.T) {
 		}
 		got += "\n"
 	}
-	want := "user:hello\nagent:Looking.\nsteps:[Read notes.md done ][List files failed no such]\nagent:Done.\nnotice:Stopped\nnotice:Earlier messages summarized\nuser:Image\n"
+	want := "user:hello\nagent:Looking.\nsteps:[Read notes.md done ][List files failed no such]\nagent:Done.\nnotice:Stopped\nnotice:Earlier messages summarized\nuser:see\n"
 	if got != want {
 		t.Errorf("got\n%swant\n%s", got, want)
 	}

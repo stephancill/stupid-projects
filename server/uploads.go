@@ -118,16 +118,28 @@ func receiveUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, file)
 }
 
-func sendUpload(w http.ResponseWriter, r *http.Request) {
-	path, found := uploadPath(r.URL.Query().Get("file"))
+func sendChatFile(w http.ResponseWriter, r *http.Request, adapter chatAdapter) {
+	id := r.URL.Query().Get("file")
+	path, found := uploadPath(id)
+	var data []byte
 	if !found {
-		text(w, http.StatusNotFound, "That file no longer exists")
-		return
+		err := error(errNoFile)
+		if files, ok := adapter.(fileAdapter); ok {
+			data, err = files.file(id)
+		}
+		if err != nil {
+			chatFailure(w, err)
+			return
+		}
 	}
 	// Only ever data, never something a browser would open as a page of this site.
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if !found {
+		_, _ = w.Write(data)
+		return
+	}
 	http.ServeFile(w, r, path)
 }
 

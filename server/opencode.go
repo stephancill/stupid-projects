@@ -314,7 +314,7 @@ func openCodeRequest(method, target, password string, body any, value any) error
 		return err
 	}
 	defer response.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	data, _ := io.ReadAll(io.LimitReader(response.Body, 64<<20))
 	if response.StatusCode/100 != 2 {
 		return &openCodeStatusError{response.StatusCode, fmt.Sprintf("%s %s: %d %s", method, target, response.StatusCode, strings.TrimSpace(string(data)))}
 	}
