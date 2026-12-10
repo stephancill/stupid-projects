@@ -183,6 +183,12 @@ func (h *hermesChats) history() ([]pastSession, error) {
 			}
 			if s.Preview != nil {
 				preview = *s.Preview
+				// Hermes cuts previews short, so the note of a file may not be whole.
+				if strings.HasPrefix(preview, "[The user sent an image") {
+					preview = "Image"
+				} else if strings.HasPrefix(preview, "[The user sent a file") {
+					preview = "File"
+				}
 			}
 			sessions = append(sessions, pastSession{
 				Agent: "hermes", ID: s.ID, Title: firstNonEmpty(oneLine(title, 100), oneLine(preview, 100), "Hermes"),
@@ -272,8 +278,10 @@ func hermesEntries(messages []hermesMessage) []chatEntry {
 		said := messageText(message.Content)
 		switch message.Role {
 		case "user":
-			if said != "" {
+			said, files := splitUploads(said)
+			if said != "" || len(files) > 0 {
 				entry(0, "user", said, nil)
+				entries[len(entries)-1].Files = files
 			}
 		case "assistant":
 			if said != "" && kind == "failed_turn" {
@@ -386,7 +394,15 @@ func limitRunes(value string, limit int) string {
 	return value
 }
 
-func (h *hermesChats) send(id, message string) (string, chatEntry, error) {
+func (h *hermesChats) send(id, message string, files []chatFile) (string, chatEntry, error) {
+	// Hermes' tools open files by path; images it also sees.
+	said := message
+	for _, file := range files {
+		if path, found := uploadPath(file.ID); found {
+			message += "\n\n" + uploadNote(file, path)
+		}
+	}
+	message = strings.TrimSpace(message)
 	h.mu.Lock()
 	current := h.runs[id]
 	running := current != nil && !current.ended
@@ -396,7 +412,7 @@ func (h *hermesChats) send(id, message string) (string, chatEntry, error) {
 			return id, chatEntry{}, err
 		}
 		var entry chatEntry
-		h.change(id, current, func(run *hermesRun) { entry = run.add("user", message) })
+		h.change(id, current, func(run *hermesRun) { entry = run.addMessage(said, files) })
 		return id, entry, nil
 	}
 	if id == "" {
@@ -424,7 +440,15 @@ func (h *hermesChats) send(id, message string) (string, chatEntry, error) {
 	var started struct {
 		ID string `json:"run_id"`
 	}
-	if err := h.call(http.MethodPost, "/v1/runs", map[string]any{"input": message, "session_id": id}, &started); err != nil {
+	input := any(message)
+	if images := imageURLs(files); len(images) > 0 {
+		parts := []any{map[string]any{"type": "text", "text": message}}
+		for _, image := range images {
+			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": image}})
+		}
+		input = []any{map[string]any{"role": "user", "content": parts}}
+	}
+	if err := h.call(http.MethodPost, "/v1/runs", map[string]any{"input": input, "session_id": id}, &started); err != nil {
 		return id, chatEntry{}, err
 	}
 	if started.ID == "" {
@@ -432,7 +456,7 @@ func (h *hermesChats) send(id, message string) (string, chatEntry, error) {
 	}
 	run.id = started.ID
 	run.state.Turn = started.ID
-	entry := run.add("user", message)
+	entry := run.addMessage(said, files)
 	h.mu.Lock()
 	h.runs[id] = run
 	h.mu.Unlock()
@@ -446,6 +470,13 @@ func (r *hermesRun) add(kind, text string) chatEntry {
 	entry := chatEntry{ID: fmt.Sprintf("live-%s-%d", r.id, n), Order: liveOrder + int64(n), Kind: kind, Text: text, At: time.Now().UnixMilli()}
 	r.state.Entries = append(r.state.Entries, entry)
 	return entry
+}
+
+func (r *hermesRun) addMessage(text string, files []chatFile) chatEntry {
+	r.add("user", text)
+	entry := &r.state.Entries[len(r.state.Entries)-1]
+	entry.Files = files
+	return *entry
 }
 
 // last is the row being added to, when it is of the kind.

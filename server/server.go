@@ -189,12 +189,18 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A JSON body forces a CORS preflight for cross-origin writes.
-	if r.Method != http.MethodGet && !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		text(w, http.StatusUnsupportedMediaType, "Expected application/json")
+	contentType := "application/json"
+	isUpload := r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/chats/") && strings.HasSuffix(r.URL.Path, "/upload")
+	if isUpload {
+		// Forces a preflight too.
+		contentType = "application/octet-stream"
+	}
+	if r.Method != http.MethodGet && !strings.HasPrefix(r.Header.Get("Content-Type"), contentType) {
+		text(w, http.StatusUnsupportedMediaType, "Expected "+contentType)
 		return
 	}
 	var body []byte
-	if r.Method == http.MethodPost {
+	if r.Method == http.MethodPost && !isUpload {
 		body, _ = io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	}
 

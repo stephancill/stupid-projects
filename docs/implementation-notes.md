@@ -274,3 +274,9 @@
 - `wait: true` on `POST /api/sessions` and `POST /api/projects` waits up to 15 seconds for a new Claude Code session's link and adds it as `url`.
 - `text` on both starts the session on that message, which also names it. stupid agent always sends one, so it starts nothing until the first message is written.
 - `POST /api/projects` accepts an existing folder when it's empty, so a project whose session failed to start can be tried again.
+
+## 2026-12-10 (files in chats)
+
+- `POST /api/chats/<agent>/upload?name=` with the file as an `application/octet-stream` body (up to 25 MB) saves it and answers `{ id, name }`. `POST messages` takes such ids in `files`, and rows list theirs in `files`. `GET files?file=<id>` returns one, always as data to download.
+- They are saved in `uploads` in the data folder, or in `STUPID_PROJECTS_UPLOADS`, each in a folder with a random name, and are never deleted.
+- Hermes gets a note with each file's path, in the words it uses for files from its other platforms, so its tools can open them. JPEG, PNG, GIF and WebP images also go to the model as images, up to 6 MB together, since Hermes takes requests up to 10 MB; larger ones only by path. A message sent while Hermes works carries only the notes. The notes are taken out again when messages are read.

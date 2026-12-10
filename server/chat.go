@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -16,7 +17,7 @@ type chatAdapter interface {
 	messages(id, cursor string) ([]chatEntry, string, error)
 	// send starts a turn, or adds to the one running, and returns the session's id and the message's row. An empty
 	// id is a new session.
-	send(id, message string) (string, chatEntry, error)
+	send(id, message string, files []chatFile) (string, chatEntry, error)
 	stop(id string) error
 	// answer responds to the request a session is waiting on.
 	answer(id, request, choice string) error
@@ -32,6 +33,7 @@ type chatEntry struct {
 	Kind  string     `json:"kind"` // user, agent, steps or notice
 	Text  string     `json:"text,omitempty"`
 	Steps []chatStep `json:"steps,omitempty"`
+	Files []chatFile `json:"files,omitempty"`
 	At    int64      `json:"at"` // Unix milliseconds
 }
 
@@ -76,12 +78,21 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 		text(w, http.StatusNotFound, "Not found")
 		return
 	}
+	switch r.Method + " " + action {
+	case "POST upload":
+		receiveUpload(w, r)
+		return
+	case "GET files":
+		sendUpload(w, r)
+		return
+	}
 	query := r.URL.Query()
 	var request struct {
-		ID      string `json:"id"`
-		Text    string `json:"text"`
-		Request string `json:"request"`
-		Choice  string `json:"choice"`
+		ID      string   `json:"id"`
+		Text    string   `json:"text"`
+		Files   []string `json:"files"`
+		Request string   `json:"request"`
+		Choice  string   `json:"choice"`
 	}
 	id := query.Get("id")
 	if r.Method == http.MethodPost {
@@ -110,11 +121,20 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 		writeJSON(w, http.StatusOK, answer)
 	case "POST messages":
 		message := strings.TrimSpace(request.Text)
-		if message == "" || len(message) > maxChatMessage {
-			text(w, http.StatusBadRequest, "Expected text")
+		if (message == "" && len(request.Files) == 0) || len(message) > maxChatMessage || len(request.Files) > maxChatFiles {
+			text(w, http.StatusBadRequest, "Expected text or files")
 			return
 		}
-		started, entry, err := adapter.send(id, message)
+		var files []chatFile
+		for _, id := range request.Files {
+			path, found := uploadPath(id)
+			if !found {
+				text(w, http.StatusBadRequest, "A file is missing. Send it again.")
+				return
+			}
+			files = append(files, chatFile{ID: id, Name: filepath.Base(path)})
+		}
+		started, entry, err := adapter.send(id, message, files)
 		logEvent(fmt.Sprintf("chat send agent=%s id=%s error=%v", agent, started, err))
 		if err != nil {
 			chatFailure(w, err)
