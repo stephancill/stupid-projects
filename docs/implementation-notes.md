@@ -248,3 +248,12 @@
 - An optional `public-url` file in the data folder holds the one `https://<host>` address (no port or path) that a reverse proxy or tunnel on the same computer serves the app at. It is read at startup; anything else in it stops the server from starting. That host passes the `Host` and `Origin` checks and can be a passkey RP ID, under the same conditions as `tailscale serve` (loopback peer, `X-Forwarded-Proto: https`). `/api/auth` and `Open Web App` report it ahead of `tailscale serve`'s address. Without the file nothing changes.
 - Direct connections are still only accepted from loopback and Tailscale addresses, since port 7447 is plain HTTP and would send the token unencrypted over a LAN.
 - The web page only takes a tailnet suffix from `*.ts.net` hosts. On another domain the suffix could cover other people's hosts, which a connect popup must not trust.
+
+## 2026-12-10 (session history and resuming)
+
+- `GET /api/sessions?path=&cursor=&limit=` lists sessions on disk, running or not, newest first: of one project, or of all without `path`. It answers `{ sessions: [{ agent, id, title, preview, path, project, updatedAt }], next }`, where `next` is the cursor of the next page or null. The limit is 30 by default and at most 100. The web page expands a project to it with `Show sessions`.
+- Claude Code's sessions are the transcripts in `~/.claude/projects`, ordered by modification time. Their title and preview come from the first 128 KB and last 256 KB of the file (Claude Code keeps rewriting `custom-title`, `ai-title` and `last-prompt` at the end), read only for the sessions on the page and cached until the file changes. Sessions without a prompt and those run by scripts (`entrypoint` starting with `sdk`) are left out. OpenCode's come from its service, so they are missing while it's stopped.
+- `POST /api/sessions/resume {id, agent}` resumes one and answers `{ id, path, url }`, with a null `url` when no link appeared within 15 seconds. For Claude Code, `id` is the session's UUID. Checked 2026-12-10 with Claude Code 2.1.337:
+  - Resuming a running session makes a copy, so a running background session is only opened, and one in a terminal answers 409. Running means `claude agents --json --all` lists it with a `pid`.
+  - A stopped background session keeps its ID and Remote Control link when resumed with `claude --bg --resume <id>` and nothing else. Any other option makes a copy.
+  - A session that only ran in a terminal keeps its ID with `claude --bg --resume <id> --remote-control <title>`.

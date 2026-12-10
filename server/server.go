@@ -284,6 +284,20 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		logEvent("web passkey registered rpId=" + rpID)
 		writeJSON(w, http.StatusOK, map[string]any{})
+	case "GET /api/sessions":
+		s.listHistory(w, r.URL.Query())
+	case "POST /api/sessions/resume":
+		var request struct {
+			ID    string `json:"id"`
+			Agent string `json:"agent"`
+		}
+		if json.Unmarshal(body, &request) != nil || !isValidAgent(request.Agent) ||
+			(request.Agent == "opencode" && !openCodeSessionIDPattern.MatchString(request.ID)) ||
+			(request.Agent != "opencode" && !transcriptIDPattern.MatchString(request.ID)) {
+			text(w, http.StatusBadRequest, `Expected {"id": string, "agent"?: "claude" | "opencode"}`)
+			return
+		}
+		s.resumeSession(w, request.ID, request.Agent)
 	case "POST /api/sessions":
 		var request struct {
 			Path  *string `json:"path"`

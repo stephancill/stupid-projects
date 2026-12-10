@@ -112,13 +112,32 @@ var (
 // non-alphanumeric character of the cwd with `-`, which is lossy, so the real path comes from a `cwd` field in a
 // transcript that encodes to the folder name. A project's time is its newest transcript's modification time.
 func loadClaudeProjects() []project {
+	var projects []project
+	for _, folder := range claudeFolders() {
+		projects = append(projects, project{Path: folder.path, LastOpenedAt: folder.transcripts[0].modified})
+	}
+	return projects
+}
+
+// claudeFolder is a project's transcripts, newest first. There is at least one.
+type claudeFolder struct {
+	path        string
+	transcripts []transcript
+}
+
+type transcript struct {
+	path     string
+	modified time.Time
+}
+
+func claudeFolders() []claudeFolder {
 	home, _ := os.UserHomeDir()
 	root := filepath.Join(home, ".claude", "projects")
 	folders, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
-	var projects []project
+	var found []claudeFolder
 	for _, folder := range folders {
 		if !folder.IsDir() || strings.HasPrefix(folder.Name(), ".") {
 			continue
@@ -127,10 +146,6 @@ func loadClaudeProjects() []project {
 		entries, err := os.ReadDir(directory)
 		if err != nil {
 			continue
-		}
-		type transcript struct {
-			path     string
-			modified time.Time
 		}
 		var transcripts []transcript
 		for _, entry := range entries {
@@ -161,9 +176,9 @@ func loadClaudeProjects() []project {
 			skippedClaudeFoldersMu.Unlock()
 			continue
 		}
-		projects = append(projects, project{Path: path, LastOpenedAt: transcripts[0].modified})
+		found = append(found, claudeFolder{path, transcripts})
 	}
-	return projects
+	return found
 }
 
 // claudeWorkingDirectory scans the first 256 KB of a transcript for a `cwd` that encodes to the folder name.

@@ -11,6 +11,7 @@ The menu bar app is Swift/AppKit. The web app and project discovery are a Go ser
 - Marks projects that already have a Scotty shell open with `●`, and shows the active count in the menu bar.
 - Clicking a project focuses its terminal in a Scotty workspace named after the project, creating the workspace and terminal if needed.
 - Optional `Run claude on Open` toggle starts `claude` when a project's terminal is first created.
+- The web app expands each project to its earlier sessions, which can be resumed.
 - The list refreshes every time the menu opens.
 - A built-in web app (`Open Web App`, port 7447) lists projects and Claude Code sessions with live updates. It can start `claude --bg --remote-control` sessions in any project, link to them on claude.ai, and stop them. It is reachable on localhost and over Tailscale.
 

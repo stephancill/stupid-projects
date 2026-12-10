@@ -214,6 +214,57 @@ func openCodeSessions() ([]map[string]any, error) {
 	return sessions, nil
 }
 
+// openCodeHistory is every top-level, unarchived session of the service, or none while it's stopped.
+func openCodeHistory() ([]pastSession, error) {
+	var list struct {
+		Data []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+			Time  struct {
+				Updated float64 `json:"updated"`
+			} `json:"time"`
+			Location struct {
+				Directory string `json:"directory"`
+			} `json:"location"`
+		} `json:"data"`
+	}
+	_, err := openCodeCall(false, http.MethodGet, "/api/session?limit=1000&order=desc&parentID=null&archived=false", nil, &list)
+	if errors.Is(err, errOpenCodeStopped) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var sessions []pastSession
+	for _, s := range list.Data {
+		sessions = append(sessions, pastSession{
+			Agent: "opencode", ID: s.ID, Title: oneLine(s.Title, 100),
+			Path: filepath.Clean(s.Location.Directory), UpdatedAt: int64(s.Time.Updated),
+		})
+	}
+	return sessions, nil
+}
+
+// openOpenCodeSession returns a session's folder and link, starting the service if needed.
+func openOpenCodeSession(id string) (string, string, error) {
+	var found struct {
+		Data struct {
+			Location struct {
+				Directory string `json:"directory"`
+			} `json:"location"`
+		} `json:"data"`
+	}
+	connection, err := openCodeCall(true, http.MethodGet, "/api/session/"+url.PathEscape(id), nil, &found)
+	var failed *openCodeStatusError
+	if errors.As(err, &failed) && failed.status == http.StatusNotFound {
+		return "", "", &resumeError{http.StatusNotFound, "That session no longer exists"}
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("opening the OpenCode session failed: %w", err)
+	}
+	return filepath.Clean(found.Data.Location.Directory), connection.link(id), nil
+}
+
 // stopOpenCodeSession interrupts a running session's current turn. The session itself stays.
 func stopOpenCodeSession(id string) error {
 	var ignored any

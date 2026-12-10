@@ -10,7 +10,11 @@
   h3 { font-size: 1rem; margin: 1rem 0 0.25rem; }
   ul { list-style: none; padding: 0; margin: 0; }
   li { display: flex; gap: 0.75rem; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid #ddd; }
-  li > div { flex: 1; min-width: 0; }
+  li { flex-wrap: wrap; }
+  li > div { flex: 1 1 14rem; min-width: 0; }
+  li.expanded { border-bottom: none; }
+  li > .actions { flex: none; margin: 0; }
+  .history { margin: 0 0 1rem 1.5rem; }
   form { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
   .meta { color: #666; font-size: 0.85rem; overflow-wrap: anywhere; }
   .error { color: #b00; }
@@ -388,26 +392,98 @@ const renderSessions = (instance) => {
   });
 };
 
+// The expanded projects' sessions, by instance and path: { sessions, next, loading, error }.
+const histories = new Map();
+
+const loadHistory = async (instance, path, history) => {
+  history.loading = true;
+  history.error = null;
+  render();
+  try {
+    const query = new URLSearchParams({ path, ...(history.next && { cursor: history.next }) });
+    const response = await fetch(`${instance.base}/api/sessions?${query}`, { headers: authHeaders(instance), cache: "no-store" });
+    if (response.status === 401) return unauthorized(instance);
+    if (!response.ok) throw new Error(await response.text());
+    const page = await response.json();
+    history.sessions.push(...page.sessions);
+    history.next = page.next;
+  } catch (error) {
+    history.error = error.message;
+  } finally {
+    history.loading = false;
+    render();
+  }
+};
+
+const toggleHistory = (instance, path) => {
+  const key = `${instance.id}:${path}`;
+  if (histories.delete(key)) return render();
+  const history = { sessions: [], next: null };
+  histories.set(key, history);
+  loadHistory(instance, path, history);
+};
+
+const renderHistory = (instance, path, history) => {
+  const rows = history.sessions.map((session) => {
+    const key = `${instance.id}:resume:${session.id}`;
+    const running = instance.state?.sessions.find((other) => session.agent === "opencode" ? other.id === session.id : other.sessionId === session.id);
+    const meta = [session.agent === "opencode" ? "OpenCode" : "Claude Code", relativeTime(session.updatedAt)].join(" · ");
+    return el("li", {},
+      el("div", {},
+        el("div", { textContent: session.title }),
+        el("div", { className: "meta", textContent: meta })),
+      running?.remoteURL
+        ? el("a", { href: running.remoteURL, target: "_blank", rel: "noopener", textContent: "Open" })
+        : el("button", {
+            textContent: pending.has(key) ? "Resuming…" : "Resume",
+            disabled: pending.has(key) || instance.status !== "live",
+            onclick: () => resumeSession({ instance, session, key }),
+          }));
+  });
+  if (history.error) rows.push(el("li", { className: "error", textContent: history.error }));
+  if (history.loading) rows.push(el("li", { className: "meta", textContent: "Loading…" }));
+  else if (history.next || history.error) rows.push(el("li", {}, el("button", { textContent: history.error ? "Try again" : "Show more", onclick: () => loadHistory(instance, path, history) })));
+  else if (rows.length === 0) rows.push(el("li", { className: "meta", textContent: "No sessions yet" }));
+  return el("ul", { className: "history" }, ...rows);
+};
+
+const resumeSession = async ({ instance, session, key }) => {
+  const tab = window.open("", "_blank");
+  if (tab) tab.opener = null;
+  const result = await post({ instance, path: "/api/sessions/resume", body: { id: session.id, agent: session.agent }, key });
+  if (!result?.url) {
+    tab?.close();
+    if (result) alert("Resumed. It's under Sessions.");
+  } else if (tab) tab.location = result.url;
+  else if (!window.open(result.url, "_blank", "noopener")) alert(`Open the session at ${result.url}`);
+};
+
 const renderProjects = (instance, query) => {
   const counts = new Map();
   for (const session of instance.state?.sessions ?? []) counts.set(session.cwd, (counts.get(session.cwd) ?? 0) + 1);
   const projects = (instance.state?.projects ?? []).filter((project) =>
     !query || project.name.toLowerCase().includes(query) || project.path.toLowerCase().includes(query));
   if (projects.length === 0) return [el("li", { className: "meta", textContent: query ? "No matching projects" : "No projects" })];
-  return projects.map((project) => {
+  return projects.flatMap((project) => {
+    const history = histories.get(`${instance.id}:${project.path}`);
     const key = `${instance.id}:spawn:${project.path}`;
     const count = counts.get(project.path);
     const meta = [project.path, project.lastOpenedAt && relativeTime(project.lastOpenedAt), count && `${count} active`]
       .filter(Boolean).join(" · ");
-    return el("li", {},
+    return [el("li", { className: history ? "expanded" : "" },
       el("div", {},
         el("div", { textContent: project.name }),
         el("div", { className: "meta", textContent: meta })),
+      el("div", { className: "actions" }, el("button", {
+        textContent: history ? "Hide sessions" : "Show sessions",
+        ariaExpanded: String(!!history),
+        onclick: () => toggleHistory(instance, project.path),
+      }),
       el("button", {
         textContent: pending.has(key) ? "Starting…" : "New session",
         disabled: pending.has(key) || instance.status !== "live",
         onclick: () => startSession({ instance, path: "/api/sessions", body: { path: project.path }, key }),
-      }));
+      }))), ...(history ? [el("li", { className: "history-row" }, el("div", {}, renderHistory(instance, project.path, history)))] : [])];
   });
 };
 
