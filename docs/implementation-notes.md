@@ -237,3 +237,14 @@
 - The server keeps one connection to the service (loopback URL, Tailscale URL and a token from one redeemed pairing code) and calls its HTTP API directly, rather than running `opencode2` on every 3-second refresh. On a connection error or a 401 (service restarted on another port, token expired) it reconnects once. Listing never starts the service: while nothing is cached it checks `opencode2 service status` first, and a stopped service has no sessions. Starting a session still starts it. OpenCode failures show as `openCodeError` on the page, apart from Claude's `error`.
 - A running OpenCode session has `Interrupt` instead of `Stop`: `POST /api/sessions/stop {id, agent: "opencode"}` calls `POST /api/session/<id>/interrupt`, which ends its current turn and keeps the session. OpenCode ids must match `ses_[A-Za-z0-9]+`.
 - The Windows PC had a second OpenCode 2, a pnpm beta (`@opencode-ai/cli@0.0.0-beta-19157`), which `opencode2` ran in a terminal. Both installs share one background service, and each CLI refuses the other's ("incompatible health protocol"), so starting a session failed while the beta's service ran. Its pnpm shims were removed and `~/.bun/bin` put first on the user PATH. pnpm could not uninstall the package over SSH (its global folder is behind a link Windows won't follow there), so its files remain.
+
+## 2026-12-10 (connections from stupid agent)
+
+- stupid agent, the iPhone app, connects to instances like the web app does. It opens `https://<name>/#connect=stupidagent://connect` in an `ASWebAuthenticationSession`. After signing in and approving, the page gets the token from `POST /api/token` and redirects to `stupidagent://connect#token=<token>`, or to `#error=denied` when declined. The app then uses the same API with `Authorization: Bearer <token>`.
+- Unlike the popup there is no opener origin to check. The approval prompt and iOS handing the scheme only to the app that started the sign-in sheet stand in for it.
+
+## 2026-12-10 (addresses other than Tailscale's)
+
+- An optional `public-url` file in the data folder holds the one `https://<host>` address (no port or path) that a reverse proxy or tunnel on the same computer serves the app at. It is read at startup; anything else in it stops the server from starting. That host passes the `Host` and `Origin` checks and can be a passkey RP ID, under the same conditions as `tailscale serve` (loopback peer, `X-Forwarded-Proto: https`). `/api/auth` and `Open Web App` report it ahead of `tailscale serve`'s address. Without the file nothing changes.
+- Direct connections are still only accepted from loopback and Tailscale addresses, since port 7447 is plain HTTP and would send the token unencrypted over a LAN.
+- The web page only takes a tailnet suffix from `*.ts.net` hosts. On another domain the suffix could cover other people's hosts, which a connect popup must not trust.

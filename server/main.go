@@ -35,7 +35,11 @@ func runCommandLine(args []string) int {
 		fmt.Println(string(data))
 		return 0
 	case "--https-url":
-		fmt.Println(tailscaleHTTPSURL())
+		if err := loadPublicURL(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println(httpsURL())
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown argument %s. Use --list-json or --https-url.\n", args[0])
@@ -48,6 +52,9 @@ func startServer() (*server, error) {
 	password, err := loadOrCreatePassword()
 	if err != nil {
 		return nil, fmt.Errorf("Failed to load the web app password at %s: %v", passwordFile(), err)
+	}
+	if err := loadPublicURL(); err != nil {
+		return nil, fmt.Errorf("Failed to load the public address: %v", err)
 	}
 	s := newServer(password)
 	if err := s.start(); err != nil {

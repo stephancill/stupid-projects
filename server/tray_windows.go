@@ -312,9 +312,9 @@ func openProject(p project) {
 	}
 }
 
-// openWebApp opens the `tailscale serve` HTTPS address when there is one, since passkeys only work there.
+// openWebApp opens the HTTPS address when there is one, since passkeys only work there.
 func openWebApp() {
-	target := tailscaleHTTPSURL()
+	target := httpsURL()
 	if target == "" {
 		target = fmt.Sprintf("http://127.0.0.1:%d", port)
 	}

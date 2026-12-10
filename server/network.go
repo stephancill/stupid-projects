@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +17,39 @@ var (
 	httpsURLCached    string
 	httpsURLCheckedAt time.Time
 )
+
+// publicURL is the HTTPS address another reverse proxy or tunnel serves this app at, from the `public-url` file in
+// the data folder, as `https://<host>`. Empty without that file. Set at startup, before the server listens.
+var publicURL string
+
+func loadPublicURL() error {
+	data, err := os.ReadFile(publicURLFile())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	value := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(string(data)), "/"))
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Port() != "" ||
+		value != "https://"+parsed.Hostname() || net.ParseIP(parsed.Hostname()) != nil {
+		return fmt.Errorf("%s must contain one address like https://my-pc.example.com", publicURLFile())
+	}
+	publicURL = value
+	return nil
+}
+
+// publicHost is publicURL's host name, or empty.
+func publicHost() string { return strings.TrimPrefix(publicURL, "https://") }
+
+// httpsURL is the app's HTTPS address: publicURL, else the one from `tailscale serve`.
+func httpsURL() string {
+	if publicURL != "" {
+		return publicURL
+	}
+	return tailscaleHTTPSURL()
+}
 
 // tailscaleHTTPSURL is the address `tailscale serve` gives this app, from `tailscale serve status --json`: the
 // web handler on port 443 that proxies `/` to the app's port. Rechecked at most once a minute until found, so

@@ -27,8 +27,9 @@ func logEvent(message string) {
 	fmt.Fprintf(file, "%s %s\n", time.Now().Format(time.RFC3339), message)
 }
 
-func passwordFile() string { return filepath.Join(dataDirectory(), "web-password") }
-func passkeysFile() string { return filepath.Join(dataDirectory(), "passkeys.json") }
+func passwordFile() string  { return filepath.Join(dataDirectory(), "web-password") }
+func publicURLFile() string { return filepath.Join(dataDirectory(), "public-url") }
+func passkeysFile() string  { return filepath.Join(dataDirectory(), "passkeys.json") }
 
 // loadOrCreatePassword reads the web app password, creating a random one on first launch: 4 groups of 5
 // characters from a 32-letter alphabet without i, l, o and 1 (100 bits), easy to type on a phone. The file is

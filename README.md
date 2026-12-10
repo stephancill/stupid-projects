@@ -53,6 +53,16 @@ tailscale serve --bg --https=443 http://127.0.0.1:7447
 
 On the HTTPS page, `Register a passkey` adds a passkey for that computer. Once one exists, the password no longer works and the login page only offers `Sign in with passkey`. `Add passkey` registers more, for example on your phone. To get the password back, delete `passkeys.json` next to `web-password`.
 
+### Without Tailscale
+
+Any reverse proxy or tunnel running on the same computer works, such as Caddy or Cloudflare Tunnel. It must serve HTTPS on port 443, forward to `http://127.0.0.1:7447`, keep the `Host` header and send `X-Forwarded-Proto: https`. Put its address in `public-url` next to `web-password`, then restart stupid projects:
+
+```
+https://my-pc.example.com
+```
+
+Anyone who can reach that address sees the sign-in page, and signing in allows starting sessions on the computer, so register a passkey. A passkey belongs to one address: if you already have one for another address, delete `passkeys.json` and sign in with the password to register again. `Add connection` in the web app still needs Tailscale names; stupid agent accepts any address.
+
 ## Windows
 
 On Windows the Go server runs on its own, with a tray icon whose menu opens projects in Windows Terminal. It needs Go on the PC (`winget install GoLang.Go`). On the PC itself, in an elevated PowerShell from the repository root:

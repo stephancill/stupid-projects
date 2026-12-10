@@ -203,11 +203,11 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{})
 		return
 	case "GET /api/auth":
-		httpsURL := any(nil)
-		if value := tailscaleHTTPSURL(); value != "" {
-			httpsURL = value
+		address := any(nil)
+		if value := httpsURL(); value != "" {
+			address = value
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"passkeys": s.passkeys.any(), "httpsURL": httpsURL})
+		writeJSON(w, http.StatusOK, map[string]any{"passkeys": s.passkeys.any(), "httpsURL": address})
 		return
 	case "POST /api/passkeys/login/options":
 		rpID := passkeyRPID(r)
@@ -404,8 +404,8 @@ func (s *server) passkeyLogin(w http.ResponseWriter, r *http.Request, body []byt
 	writeJSON(w, http.StatusOK, map[string]any{"token": s.sessionToken})
 }
 
-// passkeyRPID is the WebAuthn RP ID when the request came through `tailscale serve` over HTTPS (a loopback peer
-// with X-Forwarded-Proto: https): the Host name, which must be a MagicDNS name. Browsers only allow WebAuthn on
+// passkeyRPID is the WebAuthn RP ID when the request came through a proxy on this computer over HTTPS (a loopback
+// peer with X-Forwarded-Proto: https): the Host name, which must be a MagicDNS name or publicURL's. Browsers only allow WebAuthn on
 // HTTPS with a domain RP ID. Empty otherwise.
 func passkeyRPID(r *http.Request) string {
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -414,15 +414,15 @@ func passkeyRPID(r *http.Request) string {
 		return ""
 	}
 	name := strings.ToLower(strings.SplitN(r.Host, ":", 2)[0])
-	if !strings.HasSuffix(name, ".ts.net") {
+	if !strings.HasSuffix(name, ".ts.net") && !isPublicHost(name) {
 		return ""
 	}
 	return name
 }
 
 func passkeysNeedHTTPS() string {
-	if httpsURL := tailscaleHTTPSURL(); httpsURL != "" {
-		return "Passkeys only work on " + httpsURL
+	if address := httpsURL(); address != "" {
+		return "Passkeys only work on " + address
 	}
 	return fmt.Sprintf("Passkeys need HTTPS. Run: tailscale serve --bg --https=443 http://127.0.0.1:%d", port)
 }
@@ -679,8 +679,8 @@ func (s *server) remoteURL(id, sessionID string, startedAtMillis float64) string
 	return remote
 }
 
-// isAllowedHost guards against DNS rebinding: IP literals, localhost, Tailscale MagicDNS names (*.ts.net) and
-// single-label MagicDNS short names cannot be a name an attacker controls.
+// isAllowedHost guards against DNS rebinding: IP literals, localhost, Tailscale MagicDNS names (*.ts.net),
+// single-label names and publicURL's host cannot be a name an attacker controls.
 func isAllowedHost(hostHeader string) bool {
 	if strings.HasPrefix(hostHeader, "[") {
 		end := strings.Index(hostHeader, "]")
@@ -701,8 +701,10 @@ func isAllowedHostName(host string) bool {
 	if ip := net.ParseIP(name); ip != nil {
 		return true
 	}
-	return name == "localhost" || strings.HasSuffix(name, ".ts.net") || !strings.Contains(name, ".")
+	return name == "localhost" || strings.HasSuffix(name, ".ts.net") || !strings.Contains(name, ".") || isPublicHost(name)
 }
+
+func isPublicHost(name string) bool { return publicURL != "" && name == publicHost() }
 
 // isAllowedOrigin: an Origin of a page served by another instance, http(s) on a host that isAllowedHost accepts,
 // so a page on an arbitrary website is refused even before it would need a token.

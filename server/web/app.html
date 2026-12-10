@@ -80,6 +80,8 @@ const isHttps = location.protocol === "https:";
 // The tailnet's MagicDNS suffix (like tailxxxx.ts.net), for expanding short names.
 const tailnetSuffix = () => {
   const host = location.hostname.endsWith(".ts.net") ? location.hostname : auth.httpsURL ? new URL(auth.httpsURL).hostname : "";
+  // On any other domain, sibling names can belong to other people.
+  if (!host.endsWith(".ts.net")) return "";
   return host.split(".").slice(1).join(".");
 };
 
@@ -162,11 +164,29 @@ const isAllowedConnectOrigin = (origin) => {
   return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 };
 
+// stupid agent, the iPhone app, opens this page in a sign-in sheet that gives this URL scheme back to the app.
+const appConnectOrigin = "stupidagent://connect";
+
+// The app's Add Connection: approve, then redirect to the app with this computer's token.
+const handleAppConnectRequest = async () => {
+  if (!confirm(`Let stupid agent start and stop sessions on ${location.host}?`)) {
+    location.href = `${appConnectOrigin}#error=denied`;
+    return;
+  }
+  try {
+    const { token } = await request(instances[0], "/api/token", {});
+    location.href = `${appConnectOrigin}#token=${encodeURIComponent(token)}`;
+  } catch (error) {
+    alert(error.message);
+  }
+};
+
 // This page was opened by another computer's Add connection: approve, then send it this computer's token.
 const handleConnectRequest = async () => {
   const origin = new URLSearchParams(location.hash.slice(1)).get("connect");
   if (!origin) return;
   history.replaceState(null, "", location.pathname);
+  if (origin === appConnectOrigin) return handleAppConnectRequest();
   if (!isAllowedConnectOrigin(origin)) return alert(`Refusing to connect ${origin}: only pages on this tailnet or localhost can connect.`);
   if (!window.opener) return alert("This connection request has no page to answer. Use Add connection on the other computer again.");
   if (!confirm(`Let ${origin} use stupid projects on ${location.host}? It will be able to start and stop sessions here.`)) return window.close();
@@ -216,7 +236,7 @@ const renderPasskeys = () => {
   if (!isHttps) {
     content = link
       ? ["Passkeys and connections work on ", link, "."]
-      : ["Passkeys need HTTPS. Run tailscale serve --bg --https=443 http://127.0.0.1:7447 on this computer."];
+      : ["Passkeys need HTTPS. With Tailscale, run tailscale serve --bg --https=443 http://127.0.0.1:7447 on this computer."];
   } else if (!auth.passkeys) {
     content = [
       el("span", { textContent: "Passwords are still on. Register a passkey to turn them off." }),
