@@ -618,6 +618,10 @@ func (s *server) eventStream(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 	channel := make(chan []byte, 16)
 	s.mu.Lock()
+	if len(s.streams) == 0 {
+		// The last state may be old, and what was being worked on then says nothing about now.
+		s.lastState = withoutWorking(s.lastState)
+	}
 	s.streams[channel] = true
 	if s.lastState != nil {
 		channel <- sseData(s.lastState)
@@ -640,6 +644,16 @@ func (s *server) eventStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+func withoutWorking(state []byte) []byte {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(state, &fields) != nil {
+		return nil
+	}
+	delete(fields, "working")
+	resting, _ := json.Marshal(fields)
+	return resting
 }
 
 func sseData(state []byte) []byte { return append(append([]byte("data: "), state...), "\n\n"...) }
@@ -752,6 +766,7 @@ func (s *server) loadState() []byte {
 		sessions = []map[string]any{}
 	}
 	state["sessions"] = sessions
+	state["working"] = s.working(sessions)
 	s.mu.Lock()
 	s.sessionCount = activeCount
 	s.mu.Unlock()

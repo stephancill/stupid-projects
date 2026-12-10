@@ -290,3 +290,9 @@
 - `POST messages` for a new session takes `path` or `name`, like `/api/sessions` and `/api/projects`.
 - Claude Code marks these sessions as a script's, which the history leaves out, so their ids are kept in `claude-chats` in the data folder. They don't have Remote Control.
 - `STUPID_PROJECTS_PARENT_PIPE` is no longer passed on to programs the server starts, such as Claude Code and everything run in it.
+
+## 2026-12-11 (what sessions are working on)
+
+- `/api/state` and `/events` list the sessions at work in `working`: `{ id, status, doing }`, with the ids of `GET /api/sessions`, `status` `running` or `waiting` (on the user), and `doing` the latest step or words of the turn, or empty. `server/working.go` takes them from `claude agents` (`busy` or `waiting`; a stopped background session's `state` doesn't count) and OpenCode's running sessions. A Claude Code session's `doing` is read from the last 256 KB of its transcript. Turns run by this server replace those, since they also know of permission requests. OpenCode's have no `doing`, and Hermes turns started elsewhere aren't listed.
+- The first stream to open gets the last state without `working`, since it may be old.
+- stupid agent's chat list shows it.
