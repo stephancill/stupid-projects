@@ -260,7 +260,7 @@
 
 ## 2026-12-10 (chats, Hermes and Linux)
 
-- `/api/chats/<agent>/<action>` lets a client read and continue an agent's sessions, through a `chatAdapter` per agent (`server/chat.go`). Hermes is the only one so far. `GET messages?id=&cursor=` is a page of rows (`user`, `agent`, `steps`, `notice`), oldest first; `POST messages {id, text}` sends, with an empty id for a new chat, and steers a turn that is running; `POST stop {id}`; `POST answer {id, request, choice}` answers a permission request; `GET events?id=` streams the turn in progress. A running turn's rows are only in the stream, and `messages` leaves them out until the turn ends, when the state's `turn` changes.
+- `/api/chats/<agent>/<action>` lets a client read and continue an agent's sessions, through a `chatAdapter` per agent (`server/chat.go`). Hermes is the only one so far. `GET messages?id=&cursor=` is a page of rows (`user`, `agent`, `steps`, `notice`), oldest first; `POST messages {id, text}` sends, with an empty id for a new chat, and can be sent during a turn (see 2026-12-11); `POST stop {id}`; `POST answer {id, request, choice}` answers a permission request; `GET events?id=` streams the turn in progress. A running turn's rows are only in the stream, and `messages` leaves them out until the turn ends, when the state's `turn` changes.
 - `server/hermes.go` uses Hermes' API server on loopback, found through `API_SERVER_ENABLED`, `API_SERVER_KEY` and `API_SERVER_PORT` in `~/.hermes/.env` (or `HERMES_HOME`). Turns are Hermes runs (`/v1/runs` with a `session_id`), which go on when the phone disconnects. Its event stream is followed from the server, resuming with `last_seq`. After a restart of stupid projects, a run in progress is no longer followed, but its messages are stored. A turn started elsewhere, such as from Telegram, shows once it's stored.
 - Hermes' conversations are in `GET /api/sessions` (agent `hermes`, project `Hermes`, no path): those from Telegram, webhooks, the CLI and the API, but not its scheduled jobs, up to 200 of each.
 - `/api/state` reports `host.agents`: `claude`, `opencode` and `hermes`, as installed. macOS and Windows always report the first two.
@@ -279,7 +279,7 @@
 
 - `POST /api/chats/<agent>/upload?name=` with the file as an `application/octet-stream` body (up to 25 MB) saves it and answers `{ id, name }`. `POST messages` takes such ids in `files`, and rows list theirs in `files`. `GET files?file=<id>` returns one, always as data to download.
 - They are saved in `uploads` in the data folder, or in `STUPID_PROJECTS_UPLOADS`, each in a folder with a random name, and are never deleted.
-- Hermes gets a note with each file's path, in the words it uses for files from its other platforms, so its tools can open them. JPEG, PNG, GIF and WebP images also go to the model as images, up to 6 MB together, since Hermes takes requests up to 10 MB; larger ones only by path. A message sent while Hermes works carries only the notes. The notes are taken out again when messages are read.
+- Hermes gets a note with each file's path, in the words it uses for files from its other platforms, so its tools can open them. JPEG, PNG, GIF and WebP images also go to the model as images, up to 6 MB together, since Hermes takes requests up to 10 MB; larger ones only by path. The notes are taken out again when messages are read.
 
 ## 2026-12-11 (Claude Code chats)
 
@@ -307,3 +307,8 @@
   - OpenCode: images in tool results and messages are fetched from its message.
   - Hermes: images its tool calls name by absolute path, and files it sends with `MEDIA:<path>` (which is taken out of the text). Only files that were in a row can be fetched, by a hash of their path, up to 25 MB.
 - Checked against real Claude Code transcripts and a real OpenCode session reading an image. Permission requests and forms are only tested against a fake.
+
+## 2026-12-11 (messages sent while an agent works)
+
+- Claude Code queues them itself: it takes one in after the current tool call, or as the next turn when there isn't one or the turn is stopped. One taken in mid-turn is in the transcript as a `queued_command` attachment instead of a user's message, so `claude_transcript.go` reads those too.
+- Hermes' wait in stupid projects and start the next turn together, as one message. They used to steer the turn, which lost them: Hermes adds steering to a tool's result, so it's never stored as a message, and drops it when the turn is stopped or uses no more tools. Waiting messages are lost if stupid projects restarts.

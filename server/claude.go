@@ -317,8 +317,8 @@ func (c *claudeChats) send(message chatMessage) (string, chatEntry, error) {
 
 	var entry chatEntry
 	c.mu.Lock()
+	// Text being streamed goes on in its own row, above the message.
 	c.beginTurn(process)
-	process.streaming = false
 	entry = process.turn.addMessage(message.text, message.files)
 	c.mu.Unlock()
 	c.notify(id)

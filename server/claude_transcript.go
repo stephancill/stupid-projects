@@ -60,6 +60,23 @@ type claudeLine struct {
 		Model   string          `json:"model"`
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
+	// A message sent while Claude worked, which it took in without a turn of its own, is an attachment.
+	Attachment struct {
+		Type   string          `json:"type"`
+		Prompt json.RawMessage `json:"prompt"`
+		Mode   string          `json:"commandMode"`
+		Origin *struct {
+			Kind string `json:"kind"`
+		} `json:"origin"`
+	} `json:"attachment"`
+}
+
+// asMessage turns a message sent while Claude worked into the user's.
+func (l *claudeLine) asMessage() {
+	sent := l.Attachment
+	if l.Type == "attachment" && sent.Type == "queued_command" && sent.Mode == "prompt" && (sent.Origin == nil || sent.Origin.Kind == "human") {
+		l.Type, l.Message.Content = "user", sent.Prompt
+	}
 }
 
 const (
@@ -149,11 +166,15 @@ func claudeEntries(session string, data []byte, offset int64) []chatEntry {
 		at := offset
 		offset += int64(len(line))
 		data = data[len(line):]
-		if !bytes.Contains(line, []byte(`"user"`)) && !bytes.Contains(line, []byte(`"assistant"`)) {
+		if !bytes.Contains(line, []byte(`"user"`)) && !bytes.Contains(line, []byte(`"assistant"`)) && !bytes.Contains(line, []byte(`"queued_command"`)) {
 			continue
 		}
 		var entry claudeLine
-		if json.Unmarshal(line, &entry) != nil || entry.IsSidechain != isAgent || entry.Type != "user" && entry.Type != "assistant" {
+		if json.Unmarshal(line, &entry) != nil || entry.IsSidechain != isAgent {
+			continue
+		}
+		entry.asMessage()
+		if entry.Type != "user" && entry.Type != "assistant" {
 			continue
 		}
 		// Claude Code fills in a reply where a turn was cut off.

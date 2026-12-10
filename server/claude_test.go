@@ -206,6 +206,9 @@ func TestClaudeTranscript(t *testing.T) {
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}`,
 		`{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}`,
 		`{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}`,
+		`{"type":"attachment","attachment":{"type":"queued_command","prompt":"sent meanwhile","commandMode":"prompt"}}`,
+		`{"type":"attachment","attachment":{"type":"queued_command","prompt":[{"type":"text","text":"typed meanwhile"}],"commandMode":"prompt","origin":{"kind":"human"}}}`,
+		`{"type":"attachment","attachment":{"type":"queued_command","prompt":"a task","commandMode":"task-notification","origin":{"kind":"task-notification"}}}`,
 		`{"type":"user","isCompactSummary":true,"message":{"content":"summary"}}`,
 		`{"type":"user","message":{"content":[{"type":"text","text":"see [Image #1]"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"anBlZw=="}}]}}`,
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"cut o`,
@@ -225,7 +228,7 @@ func TestClaudeTranscript(t *testing.T) {
 		}
 		got += "\n"
 	}
-	want := "user:hello\nagent:Looking.\nsteps:[Read notes.md done ][List files failed no such]\nagent:Done.\nnotice:Stopped\nnotice:Earlier messages summarized\nuser:see\n"
+	want := "user:hello\nagent:Looking.\nsteps:[Read notes.md done ][List files failed no such]\nagent:Done.\nnotice:Stopped\nuser:sent meanwhile\nuser:typed meanwhile\nnotice:Earlier messages summarized\nuser:see\n"
 	if got != want {
 		t.Errorf("got\n%swant\n%s", got, want)
 	}

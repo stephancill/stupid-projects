@@ -16,8 +16,8 @@ import (
 type chatAdapter interface {
 	// messages is a page of a session, oldest first, and the cursor of the page before it, or empty.
 	messages(id, cursor string) ([]chatEntry, string, error)
-	// send starts a turn, or adds to the one running, and returns the session's id and the message's row. An empty
-	// id is a new session.
+	// send starts a turn, or adds to the one running or waits for it to end, and returns the session's id and the
+	// message's row. An empty id is a new session.
 	send(message chatMessage) (string, chatEntry, error)
 	stop(id string) error
 	// answer responds to the request a session is waiting on.
@@ -244,6 +244,7 @@ type chatTurn struct {
 	state   chatState
 	ended   bool
 	lastSeq int64
+	next    []chatMessage // sent during the turn, for the next one
 }
 
 func (t *chatTurn) add(kind, text string) chatEntry {

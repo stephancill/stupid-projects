@@ -13,6 +13,7 @@ import (
 // fakeHermes answers like Hermes' API server. Lines sent to events are the run's event stream.
 func fakeHermes(t *testing.T, events chan string) (*hermesChats, chan string) {
 	calls := make(chan string, 100)
+	runs := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer key" {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -27,14 +28,25 @@ func fakeHermes(t *testing.T, events chan string) (*hermesChats, chan string) {
 		switch {
 		case call == "GET /v1/runs/run_1/events":
 			w.(http.Flusher).Flush()
-			for event := range events {
-				fmt.Fprintf(w, "id: 1\ndata: %s\n\n", event)
-				w.(http.Flusher).Flush()
+			for {
+				select {
+				case event, open := <-events:
+					if !open {
+						return
+					}
+					fmt.Fprintf(w, "id: 1\ndata: %s\n\n", event)
+					w.(http.Flusher).Flush()
+				case <-r.Context().Done():
+					return
+				}
 			}
+		case call == "GET /v1/runs/run_2/events":
+			fmt.Fprint(w, "data: {\"event\":\"run.failed\",\"error\":\"no credit\"}\n\n")
 		case call == "GET /v1/runs/run_1":
 			fmt.Fprint(w, `{"status":"running"}`)
 		case call == "POST /v1/runs":
-			fmt.Fprint(w, `{"run_id":"run_1"}`)
+			runs++
+			fmt.Fprintf(w, `{"run_id":"run_%d"}`, runs)
 		case call == "POST /api/sessions":
 			fmt.Fprint(w, `{"session":{"id":"new"}}`)
 		case strings.HasSuffix(r.URL.Path, "/messages"):
@@ -47,7 +59,7 @@ func fakeHermes(t *testing.T, events chan string) (*hermesChats, chan string) {
 				{"id":6,"role":"assistant","content":[{"type":"text","text":"done"}],"timestamp":4}]}`)
 		case call == "GET /api/sessions":
 			fmt.Fprint(w, `{"data":[]}`)
-		case call == "POST /v1/runs/run_1/stop", call == "POST /v1/runs/run_1/approval", call == "POST /v1/runs/run_1/steer":
+		case call == "POST /v1/runs/run_1/stop", call == "POST /v1/runs/run_1/approval":
 			fmt.Fprint(w, `{}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -142,12 +154,19 @@ func TestHermesTurn(t *testing.T) {
 	if _, _, err := hermes.send(chatMessage{id: id, text: "more"}); err != nil {
 		t.Error(err)
 	}
-	if call := <-calls; call != "POST /v1/runs/run_1/steer map[input:more]" {
+	if _, _, err := hermes.send(chatMessage{id: id, text: "and more"}); err != nil {
+		t.Error(err)
+	}
+	if entries := hermes.state(id).Entries; len(entries) != 6 || entries[5].Text != "and more" {
+		t.Errorf("rows with messages waiting %+v", entries)
+	}
+	events <- `{"event":"run.completed"}`
+	// The waiting messages start a turn when the first ends.
+	if call := <-calls; call != "POST /v1/runs map[input:more\n\nand more session_id:new]" {
 		t.Error(call)
 	}
-	events <- `{"event":"run.failed","error":"no credit"}`
-	waitFor(t, "the end", func() bool { return hermes.state(id).Status == "idle" })
-	if state := hermes.state(id); state.Error != "no credit" || len(state.Entries) != 0 || state.Turn != "run_1-ended" {
+	waitFor(t, "the end", func() bool { return hermes.state(id).Turn == "run_2-ended" })
+	if state := hermes.state(id); state.Error != "no credit" || len(state.Entries) != 0 {
 		t.Errorf("after the end %+v", state)
 	}
 	close(events)

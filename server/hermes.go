@@ -30,6 +30,7 @@ type hermesChats struct {
 	chatHub
 	files diskFiles
 
+	sendMu   sync.Mutex
 	listMu   sync.Mutex
 	listed   []pastSession
 	listedAt time.Time
@@ -446,7 +447,20 @@ func limitRunes(value string, limit int) string {
 }
 
 func (h *hermesChats) send(sent chatMessage) (string, chatEntry, error) {
+	h.sendMu.Lock()
+	defer h.sendMu.Unlock()
 	id, message, files := sent.id, sent.text, sent.files
+	// A message sent while Hermes works waits for the turn to end. Steering the turn instead would lose the message:
+	// Hermes drops it when the turn is stopped or uses no more tools, and never stores it as one.
+	h.mu.Lock()
+	if current := h.turns[id]; current != nil && !current.ended {
+		entry := current.addMessage(message, files)
+		current.next = append(current.next, sent)
+		h.mu.Unlock()
+		h.notify(id)
+		return id, entry, nil
+	}
+	h.mu.Unlock()
 	// Hermes' tools open files by path; images it also sees.
 	said := message
 	for _, file := range files {
@@ -455,18 +469,6 @@ func (h *hermesChats) send(sent chatMessage) (string, chatEntry, error) {
 		}
 	}
 	message = strings.TrimSpace(message)
-	h.mu.Lock()
-	current := h.turns[id]
-	running := current != nil && !current.ended
-	h.mu.Unlock()
-	if running {
-		if err := h.call(http.MethodPost, "/v1/runs/"+current.id+"/steer", map[string]any{"input": message}, &struct{}{}); err != nil {
-			return id, chatEntry{}, err
-		}
-		var entry chatEntry
-		h.change(id, current, func(run *chatTurn) { entry = run.addMessage(said, files) })
-		return id, entry, nil
-	}
 	if id == "" {
 		var created struct {
 			Session struct {
@@ -668,6 +670,31 @@ func (h *hermesChats) end(id string, run *chatTurn, status, failure string) {
 	h.listMu.Lock()
 	h.listedAt = time.Time{}
 	h.listMu.Unlock()
+	h.sendWaiting(id, run)
+}
+
+// sendWaiting starts a turn on the messages sent during the last one.
+func (h *hermesChats) sendWaiting(id string, run *chatTurn) {
+	h.mu.Lock()
+	waiting := run.next
+	run.next = nil
+	h.mu.Unlock()
+	if len(waiting) == 0 {
+		return
+	}
+	together := chatMessage{id: id}
+	var texts []string
+	for _, message := range waiting {
+		if message.text != "" {
+			texts = append(texts, message.text)
+		}
+		together.files = append(together.files, message.files...)
+	}
+	together.text = strings.Join(texts, "\n\n")
+	if _, _, err := h.send(together); err != nil {
+		logEvent("hermes waiting message failed error=" + err.Error())
+		h.change(id, run, func(run *chatTurn) { run.state.Error = "Your message wasn't sent: " + err.Error() })
+	}
 }
 
 func (h *hermesChats) running(id string) (*chatTurn, error) {
