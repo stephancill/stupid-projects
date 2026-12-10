@@ -288,6 +288,8 @@
 - Two programs writing to one session lose messages, so sending to one that is open elsewhere closes it there first (`claude stop` for a background one, else ending its process). When it's busy, `POST messages` answers 428 unless it has `takeOver: true`.
 - Permission requests offer once, for this session (the rules Claude Code suggests, never saved), or deny. `AskUserQuestion` is asked one question at a time.
 - `POST messages` for a new session takes `path` or `name`, like `/api/sessions` and `/api/projects`.
+- Agents a Claude Code session starts (`server/claude_agents.go`) are in the state's `agents`: `{id, title, working, updatedAt}`, the working ones first. Claude Code keeps each in `<session>/subagents` (`agent-<id>.jsonl` and `.meta.json`, which gets `finished`). One counts as working when it isn't finished or stopped, its session is open (a file in `~/.claude/sessions`), and it has written something since the session opened and in the last hour. An agent's chat id is `<session>:<agent>`: `messages` and `events` take it, sending and stopping don't. Its report, a `SubagentHandback` call, is a message. A step that started an agent has the chat's id in `agent`.
+- A session with working agents isn't closed for being idle, and counts as running for keeping the computer awake. Closing it stopped its agents.
 - Claude Code marks these sessions as a script's, which the history leaves out, so their ids are kept in `claude-chats` in the data folder. They don't have Remote Control.
 - `STUPID_PROJECTS_PARENT_PIPE` is no longer passed on to programs the server starts, such as Claude Code and everything run in it.
 

@@ -118,8 +118,8 @@ func (c *claudeChats) running() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	count := 0
-	for _, turn := range c.turns {
-		if !turn.ended {
+	for id, turn := range c.turns {
+		if !turn.ended || c.hasWorkingAgents(id) {
 			count++
 		}
 	}
@@ -168,6 +168,9 @@ func newUUID() string {
 
 // transcript is a session's file, or empty.
 func (c *claudeChats) transcript(id string) string {
+	if session, agent, isAgent := splitClaudeAgent(id); isAgent {
+		return claudeAgentTranscript(c.transcript(session), agent)
+	}
 	if !transcriptIDPattern.MatchString(id) {
 		return ""
 	}
@@ -214,24 +217,36 @@ func (c *claudeChats) messages(id, cursor string) ([]chatEntry, string, error) {
 		}
 		return nil, "", &requestError{http.StatusNotFound, "That chat no longer exists"}
 	}
-	return claudeTranscriptPage(path, cursor, end)
+	entries, next, err := claudeTranscriptPage(path, cursor, end)
+	c.linkAgents(id, entries)
+	if cursor == "" && c.agentWorking(id) {
+		for e := range entries {
+			for s := range entries[e].Steps {
+				if entries[e].Steps[s].pending {
+					entries[e].Steps[s].State = "running"
+				}
+			}
+		}
+	}
+	return entries, next, err
 }
 
-// subscribe also signals when a session's transcript grows, since it may be running somewhere else.
+// subscribe also signals when a session's transcript grows, since it may be running somewhere else, and when its
+// agents start and finish.
 func (c *claudeChats) subscribe(id string) (<-chan struct{}, func()) {
 	channel, unsubscribe := c.chatHub.subscribe(id)
 	done := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
-		size := c.transcriptSize(id)
+		size, working := c.transcriptSize(id), c.workingAgents(id)
 		for {
 			select {
 			case <-done:
 				return
 			case <-ticker.C:
-				if now := c.transcriptSize(id); now != size {
-					size = now
+				if nowSize, nowWorking := c.transcriptSize(id), c.workingAgents(id); nowSize != size || nowWorking != working {
+					size, working = nowSize, nowWorking
 					c.notify(id)
 				}
 			}
@@ -245,6 +260,15 @@ func (c *claudeChats) subscribe(id string) (<-chan struct{}, func()) {
 
 func (c *claudeChats) state(id string) chatState {
 	state := c.chatHub.state(id)
+	if _, _, isAgent := splitClaudeAgent(id); isAgent {
+		if c.agentWorking(id) {
+			state.Status = "running"
+		}
+		state.Turn = fmt.Sprintf("read-%d", c.transcriptSize(id))
+		return state
+	}
+	state.Agents = c.subagents(id)
+	c.linkAgents(id, state.Entries)
 	if state.Status == "idle" {
 		// Changes whenever there is more to read.
 		state.Turn = fmt.Sprintf("read-%d", c.transcriptSize(id))
@@ -256,6 +280,9 @@ func (c *claudeChats) send(message chatMessage) (string, chatEntry, error) {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	id := message.id
+	if _, _, isAgent := splitClaudeAgent(id); isAgent {
+		return id, chatEntry{}, &requestError{http.StatusConflict, "Only Claude can message its agents."}
+	}
 	content := claudeContent(message)
 
 	c.processMu.Lock()
@@ -447,6 +474,11 @@ func (c *claudeChats) closeIdle(process *claudeProcess) {
 	busy := process.turn != nil && !process.turn.ended
 	c.mu.Unlock()
 	if busy {
+		return
+	}
+	// Its agents would stop with it.
+	if c.hasWorkingAgents(process.id) {
+		process.idle.Reset(c.idleAfter)
 		return
 	}
 	c.forget(process)
@@ -668,7 +700,7 @@ func (c *claudeChats) dropImages(id string) {
 	}
 }
 
-var claudeImagePattern = regexp.MustCompile(`^cl-([0-9a-f_]{36})-(\d{1,15})-(\d{1,4})-(\d{1,4})/[^/]+$`)
+var claudeImagePattern = regexp.MustCompile(`^cl-([0-9a-f_]{36}(?:\.[A-Za-z0-9_]+)?)-(\d{1,15})-(\d{1,4})-(\d{1,4})/[^/]+$`)
 
 func (c *claudeChats) file(id string) ([]byte, error) {
 	c.imagesMu.Lock()
@@ -681,7 +713,7 @@ func (c *claudeChats) file(id string) ([]byte, error) {
 	if match == nil {
 		return nil, errNoFile
 	}
-	path := c.transcript(strings.ReplaceAll(match[1], "_", "-"))
+	path := c.transcript(strings.NewReplacer("_", "-", ".", ":").Replace(match[1]))
 	if path == "" {
 		return nil, errNoFile
 	}

@@ -50,8 +50,11 @@ type chatStep struct {
 	Title  string `json:"title"`
 	Detail string `json:"detail,omitempty"`
 	State  string `json:"state"` // running, done or failed
+	// Agent is the chat of the agent the step started.
+	Agent string `json:"agent,omitempty"`
 
-	tool string
+	tool    string
+	pending bool // without a result yet
 }
 
 // chatState is the turn in progress. Entries are its rows so far, which messages leaves out until it ends; Turn
@@ -62,6 +65,8 @@ type chatState struct {
 	Request *chatRequest `json:"request"`
 	Error   string       `json:"error,omitempty"`
 	Turn    string       `json:"turn"`
+	// Agents are those the session started.
+	Agents []chatAgent `json:"agents,omitempty"`
 }
 
 // chatRequest is something the agent may only do with permission.

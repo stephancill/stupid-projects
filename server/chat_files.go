@@ -11,7 +11,7 @@ import (
 )
 
 // fileAdapter is a chatAdapter whose rows have files other than uploads, such as images the agent looked at. Such a
-// file's id is `<letters, digits and dashes>/<name>`, like an upload's.
+// file's id is `<letters, digits, dots and dashes>/<name>`, like an upload's.
 type fileAdapter interface {
 	file(id string) ([]byte, error)
 }

@@ -53,7 +53,10 @@ type claudeLine struct {
 	IsSidechain bool   `json:"isSidechain"`
 	IsSummary   bool   `json:"isCompactSummary"`
 	IsAPIError  bool   `json:"isApiErrorMessage"`
-	Message     struct {
+	Origin      struct {
+		Kind string `json:"kind"`
+	} `json:"origin"`
+	Message struct {
 		Model   string          `json:"model"`
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
@@ -87,10 +90,15 @@ func claudeTranscriptPage(path, cursor string, end int64) ([]chatEntry, string, 
 		}
 		end = min(end, before)
 	}
+	session := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	if folder := filepath.Dir(path); filepath.Base(folder) == "subagents" {
+		session = filepath.Base(filepath.Dir(folder)) + ":" + strings.TrimPrefix(session, "agent-")
+	}
 	var data []byte
 	start := end
-	for {
-		size := min(int64(claudeReadChunk), start)
+	// Twice as much each time, since all of it is read again.
+	for read := int64(claudeReadChunk); ; read *= 2 {
+		size := min(read, start)
 		chunk := make([]byte, size)
 		if _, err := file.ReadAt(chunk, start-size); err != nil && size > 0 {
 			return nil, "", err
@@ -105,7 +113,7 @@ func claudeTranscriptPage(path, cursor string, end int64) ([]chatEntry, string, 
 				continue
 			}
 		}
-		entries := claudeEntries(strings.TrimSuffix(filepath.Base(path), ".jsonl"), data[first:], start+int64(first))
+		entries := claudeEntries(session, data[first:], start+int64(first))
 		if start == 0 {
 			return entries, "", nil
 		}
@@ -121,8 +129,10 @@ var claudeTags = regexp.MustCompile(`^<(command-|local-command|task-notification
 // claudeAdded is what Claude Code adds inside the user's own messages.
 var claudeAdded = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>|</?pasted_content[^>]*>|\[Image: source: [^\]\n]*\]|\[Image #\d+\]`)
 
-// claudeEntries turns transcript lines into rows. Offset is where the data is in the file.
+// claudeEntries turns transcript lines into rows. Offset is where the data is in the file, which is a session's, or
+// one of its agents', by chat id.
 func claudeEntries(session string, data []byte, offset int64) []chatEntry {
+	_, _, isAgent := splitClaudeAgent(session)
 	type result struct {
 		text   string
 		failed bool
@@ -143,7 +153,7 @@ func claudeEntries(session string, data []byte, offset int64) []chatEntry {
 			continue
 		}
 		var entry claudeLine
-		if json.Unmarshal(line, &entry) != nil || entry.IsSidechain || entry.Type != "user" && entry.Type != "assistant" {
+		if json.Unmarshal(line, &entry) != nil || entry.IsSidechain != isAgent || entry.Type != "user" && entry.Type != "assistant" {
 			continue
 		}
 		// Claude Code fills in a reply where a turn was cut off.
@@ -183,13 +193,26 @@ func claudeEntries(session string, data []byte, offset int64) []chatEntry {
 					kind = "notice"
 				}
 				add(kind, strings.TrimSpace(block.Text))
+			case entry.Type == "assistant" && block.Type == "tool_use" && block.Name == "SubagentHandback":
+				// An agent's last word is a call.
+				var report struct {
+					Message string `json:"message"`
+				}
+				if json.Unmarshal(block.Input, &report) == nil && strings.TrimSpace(report.Message) != "" {
+					add("agent", strings.TrimSpace(report.Message))
+				}
 			case entry.Type == "assistant" && block.Type == "tool_use":
 				if n := len(entries); n == 0 || entries[n-1].Kind != "steps" {
 					add("steps", "")
 				}
 				row := &entries[len(entries)-1]
-				row.Steps = append(row.Steps, chatStep{Title: claudeToolTitle(block.Name, block.Input), State: "done"})
+				row.Steps = append(row.Steps, chatStep{Title: claudeToolTitle(block.Name, block.Input), State: "done", tool: block.ID, pending: true})
 				places[block.ID] = [2]int{len(entries) - 1, len(row.Steps) - 1}
+			case isAgent && entry.Origin.Kind == "coordinator" && block.Type == "text":
+				// Between what Claude Code says about it.
+				_, message, _ := strings.Cut(block.Text, "\n")
+				message, _, _ = strings.Cut(message, "\n\nThis is how Claude Code")
+				said = append(said, message)
 			case entry.Type == "user" && !entry.IsMeta && block.Type == "text":
 				said = append(said, block.Text)
 			case entry.Type == "user" && !entry.IsMeta && block.Type == "image":
@@ -222,7 +245,7 @@ func claudeEntries(session string, data []byte, offset int64) []chatEntry {
 	for id, place := range places {
 		if result, found := results[id]; found {
 			step := &entries[place[0]].Steps[place[1]]
-			step.Detail = result.text
+			step.Detail, step.pending = result.text, false
 			if result.failed {
 				step.State = "failed"
 			}
@@ -235,7 +258,7 @@ func claudeEntries(session string, data []byte, offset int64) []chatEntry {
 // when j is negative.
 func claudeImage(session string, offset int64, i, j int, block claudeBlock) chatFile {
 	name := imageName(block.Source.Kind)
-	return chatFile{ID: fmt.Sprintf("cl-%s-%d-%d-%d/%s", strings.ReplaceAll(session, "-", "_"), offset, i, j+1, name), Name: name}
+	return chatFile{ID: fmt.Sprintf("cl-%s-%d-%d-%d/%s", strings.NewReplacer("-", "_", ":", ".").Replace(session), offset, i, j+1, name), Name: name}
 }
 
 // readClaudeImage reads an image claudeImage named.
@@ -309,7 +332,7 @@ func claudeToolTitle(tool string, input json.RawMessage) string {
 	case "WebFetch":
 		verb, subject = "Read", value("url")
 	case "Task", "Agent":
-		verb, subject = "Delegate:", value("description")
+		verb, subject = "Start agent:", value("description")
 	case "Skill":
 		verb, subject = "Use skill", value("skill")
 	case "TodoWrite", "TaskCreate", "TaskUpdate":
