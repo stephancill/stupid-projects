@@ -136,8 +136,9 @@ func (c *openCodeConnection) link(sessionID string) string {
 	return fmt.Sprintf("%s/server/%s/session/%s?auth_token=%s", c.tailnet, serverKey, url.PathEscape(sessionID), url.QueryEscape(authToken))
 }
 
-// openCodeSession creates an empty session in the service (starting it if needed) and returns its id and link.
-func openCodeSession(directory, title string) (string, string, error) {
+// openCodeSession creates a session in the service (starting it if needed), sends it the message if there is one, and
+// returns its id and link.
+func openCodeSession(directory, title, message string) (string, string, error) {
 	var created struct {
 		Data struct {
 			ID string `json:"id"`
@@ -150,6 +151,12 @@ func openCodeSession(directory, title string) (string, string, error) {
 	}
 	if created.Data.ID == "" {
 		return "", "", errors.New("OpenCode created a session without an id")
+	}
+	if message != "" {
+		var ignored any
+		if _, err := openCodeCall(true, http.MethodPost, "/api/session/"+url.PathEscape(created.Data.ID)+"/prompt", map[string]any{"text": message}, &ignored); err != nil {
+			return "", "", fmt.Errorf("sending the message to OpenCode failed: %w", err)
+		}
 	}
 	return created.Data.ID, connection.link(created.Data.ID), nil
 }

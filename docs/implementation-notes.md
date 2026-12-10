@@ -272,3 +272,5 @@
 
 - `POST /api/sessions` without a `path` starts the session in the scratch folder, made if it's missing: `~/scratch` on macOS and Linux, and `%USERPROFILE%\environments\personal\scratch` on Windows. Claude Code must trust it, like any folder.
 - `wait: true` on `POST /api/sessions` and `POST /api/projects` waits up to 15 seconds for a new Claude Code session's link and adds it as `url`.
+- `text` on both starts the session on that message, which also names it. stupid agent always sends one, so it starts nothing until the first message is written.
+- `POST /api/projects` accepts an existing folder when it's empty, so a project whose session failed to start can be tried again.
