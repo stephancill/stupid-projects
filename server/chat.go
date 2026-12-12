@@ -33,6 +33,7 @@ type chatMessage struct {
 	files    []chatFile
 	folder   string // where a new session works, for agents that work in folders
 	takeOver bool   // stop what a session open elsewhere is doing
+	model    string // from this message on, for agents that choose models; empty to leave it
 }
 
 // chatEntry is a row of a chat. Order orders rows across pages.
@@ -82,6 +83,8 @@ const liveOrder = int64(1) << 50
 
 var chatIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
+var chatModelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/@+\[\]-]{0,199}$`)
+
 const maxChatMessage = 100_000
 
 // chat answers /api/chats/<agent>/<action>.
@@ -112,6 +115,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 		Path     string `json:"path"`
 		Name     string `json:"name"`
 		TakeOver bool   `json:"takeOver"`
+		Model    string `json:"model"`
 	}
 	id := query.Get("id")
 	if r.Method == http.MethodPost {
@@ -121,7 +125,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 		}
 		id = request.ID
 	}
-	isNew := r.Method == http.MethodPost && action == "messages" && id == ""
+	isNew := (r.Method == http.MethodPost && action == "messages" || r.Method == http.MethodGet && action == "models") && id == ""
 	if !isNew && !chatIDPattern.MatchString(id) {
 		text(w, http.StatusBadRequest, "Invalid id")
 		return
@@ -153,7 +157,13 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 			}
 			files = append(files, chatFile{ID: id, Name: filepath.Base(path)})
 		}
-		sending := chatMessage{id: id, text: message, files: files, takeOver: request.TakeOver}
+		sending := chatMessage{id: id, text: message, files: files, takeOver: request.TakeOver, model: request.Model}
+		if sending.model != "" {
+			if _, chooses := adapter.(chatModelChooser); !chooses || !chatModelPattern.MatchString(sending.model) {
+				text(w, http.StatusBadRequest, "Invalid model")
+				return
+			}
+		}
 		if isNew && agent != "hermes" {
 			var err error
 			if sending.folder, err = sessionFolder(request.Path, request.Name); err != nil {
@@ -180,6 +190,18 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{})
+	case "GET models":
+		chooser, chooses := adapter.(chatModelChooser)
+		if !chooses {
+			text(w, http.StatusNotFound, "Not found")
+			return
+		}
+		models, err := chooser.models(id)
+		if err != nil {
+			chatFailure(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, models)
 	case "GET events":
 		streamChat(w, r, adapter, id)
 	default:

@@ -377,6 +377,14 @@ func (c *openCodeChats) send(message chatMessage) (string, chatEntry, error) {
 			files = append(files, map[string]any{"uri": (&url.URL{Scheme: "file", Path: filepath.ToSlash("/" + strings.TrimPrefix(path, "/"))}).String(), "name": file.Name})
 		}
 	}
+	var model *openCodeModelRef
+	if message.model != "" {
+		ref, err := parseOpenCodeModel(message.model)
+		if err != nil {
+			return id, chatEntry{}, err
+		}
+		model = &ref
+	}
 	if id == "" {
 		var created struct {
 			Data struct {
@@ -387,10 +395,17 @@ func (c *openCodeChats) send(message chatMessage) (string, chatEntry, error) {
 		if title := oneLine(message.text, 60); title != "" {
 			body["title"] = title
 		}
+		if model != nil {
+			body["model"] = model
+		}
 		if err := c.call(http.MethodPost, "/api/session", body, &created); err != nil {
 			return "", chatEntry{}, c.fail(err)
 		}
 		id = created.Data.ID
+	} else if model != nil {
+		if err := c.switchModel(id, *model); err != nil {
+			return id, chatEntry{}, err
+		}
 	}
 	path, err := openCodeSessionPath(id)
 	if err != nil {

@@ -27,6 +27,20 @@ func fakeClaude() {
 	for input.Scan() {
 		line := input.Text()
 		switch {
+		case strings.Contains(line, `"subtype":"initialize"`):
+			var request struct {
+				ID string `json:"request_id"`
+			}
+			_ = json.Unmarshal([]byte(line), &request)
+			say(`{"type":"control_response","response":{"subtype":"success","request_id":"` + request.ID + `","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Opus 5.5"},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5"},{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku 5.5"}]}}}`)
+		case strings.Contains(line, `"subtype":"set_model"`):
+			var request struct {
+				Request struct {
+					Model string `json:"model"`
+				} `json:"request"`
+			}
+			_ = json.Unmarshal([]byte(line), &request)
+			say(`{"type":"assistant","message":{"content":[{"type":"text","text":"now ` + request.Request.Model + `"}]}}`)
 		case strings.Contains(line, `"interrupt"`):
 			say(`{"type":"result","subtype":"error_during_execution","is_error":true}`)
 		case strings.Contains(line, "please crash"):

@@ -36,6 +36,8 @@ type claudeChats struct {
 
 	imagesMu sync.Mutex
 	images   map[string][]byte // of turns in progress, by file id
+
+	modelCache claudeModelCache
 }
 
 type claudeAgent struct {
@@ -55,6 +57,7 @@ type claudeProcess struct {
 	errors  *tailBuffer
 
 	// Guarded by the hub's lock.
+	model     string // as chosen, empty for Claude Code's own choice
 	turn      *chatTurn
 	streaming bool // text is being added to the last agent row
 	stopping  bool
@@ -284,6 +287,7 @@ func (c *claudeChats) send(message chatMessage) (string, chatEntry, error) {
 		return id, chatEntry{}, &requestError{http.StatusConflict, "Only Claude can message its agents."}
 	}
 	content := claudeContent(message)
+	model := message.model
 
 	c.processMu.Lock()
 	process := c.processes[id]
@@ -308,10 +312,30 @@ func (c *claudeChats) send(message chatMessage) (string, chatEntry, error) {
 				return id, chatEntry{}, err
 			}
 			args = append(args, "--resume", id)
+			// Resumed, it goes on with the model it last answered with.
+			if model == "" {
+				model = claudeLastModel(path)
+			}
+		}
+		if model != "" {
+			args = append(args, "--model", model)
 		}
 		var err error
 		if process, err = c.start(id, args, folder); err != nil {
 			return id, chatEntry{}, err
+		}
+		c.mu.Lock()
+		process.model = model
+		c.mu.Unlock()
+	} else if model != "" {
+		c.mu.Lock()
+		changed := process.model != model
+		process.model = model
+		c.mu.Unlock()
+		if changed {
+			if err := process.write(map[string]any{"type": "control_request", "request_id": newUUID(), "request": map[string]any{"subtype": "set_model", "model": model}}); err != nil {
+				return id, chatEntry{}, &requestError{http.StatusBadGateway, "Claude stopped. Try again."}
+			}
 		}
 	}
 
@@ -415,13 +439,8 @@ func (c *claudeChats) start(id string, args []string, folder string) (*claudePro
 		return nil, err
 	}
 	command.Dir = folder
-	// Started from a Claude Code session, such as while developing, it would take itself for part of that one.
 	if command.Env == nil {
-		for _, variable := range os.Environ() {
-			if name, _, _ := strings.Cut(variable, "="); name != "CLAUDECODE" && (!strings.HasPrefix(name, "CLAUDE_") || name == "CLAUDE_CONFIG_DIR") {
-				command.Env = append(command.Env, variable)
-			}
-		}
+		command.Env = claudeEnvironment()
 	}
 	hideWindow(command)
 	stdin, err := command.StdinPipe()
@@ -453,6 +472,18 @@ func (c *claudeChats) start(id string, args []string, folder string) (*claudePro
 		c.ended(process, err)
 	}()
 	return process, nil
+}
+
+// claudeEnvironment is this program's, without what would make Claude Code take itself for part of a session
+// that started this program, such as while developing.
+func claudeEnvironment() []string {
+	var environment []string
+	for _, variable := range os.Environ() {
+		if name, _, _ := strings.Cut(variable, "="); name != "CLAUDECODE" && (!strings.HasPrefix(name, "CLAUDE_") || name == "CLAUDE_CONFIG_DIR") {
+			environment = append(environment, variable)
+		}
+	}
+	return environment
 }
 
 func (p *claudeProcess) write(message any) error {

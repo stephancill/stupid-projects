@@ -312,3 +312,11 @@
 
 - Claude Code queues them itself: it takes one in after the current tool call, or as the next turn when there isn't one or the turn is stopped. One taken in mid-turn is in the transcript as a `queued_command` attachment instead of a user's message, so `claude_transcript.go` reads those too.
 - Hermes' wait in stupid projects and start the next turn together, as one message. They used to steer the turn, which lost them: Hermes adds steering to a tool's result, so it's never stored as a message, and drops it when the turn is stopped or uses no more tools. Waiting messages are lost if stupid projects restarts.
+
+## 2026-12-12 (choosing a chat's model)
+
+- `GET /api/chats/<agent>/models?id=` answers `{ models: [{id, name, detail?, group?}], current? }`: what the agent can work with, and the session's model, or a new one's without an id. Claude Code and OpenCode have it (`chatModelChooser`, `server/chat_models.go`); Hermes answers 404.
+- `POST messages` takes `model`, an id from that list, and the session works with it from that message on. Without one, nothing changes.
+- Claude Code: the list is the `models` of its `initialize` response, from a `claude --print` started only for that and kept for 10 minutes. A session's model is the one chosen here, else its transcript's last answer's (mapped from the full id to the list's name, such as `opus`, where it has one). A new process gets `--model`; a resumed one gets its last model when none is chosen, since Claude Code would otherwise start on its own choice. A running one gets a `set_model` control request when the model changes.
+- OpenCode: the enabled models from `/api/model`, not deprecated, with their provider's name from `/api/provider`. Ids are `<provider>/<model>` (a model's own id may have slashes). The session's model is its `model`, else `/api/model/default`. A new session is created with the model; an existing one switches with `POST /api/session/<id>/model` when it differs.
+- Checked 2026-12-12 against Claude Code 2.1.337 (14 models; a session's model from its transcript) and the OpenCode service (431 models; a session's and the default). Switching mid-turn is only tested against a fake.
