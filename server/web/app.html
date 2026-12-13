@@ -21,6 +21,11 @@
   .actions { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin: 0.25rem 0; }
   input { font-size: 1rem; padding: 0.4rem; }
   input[type=search] { width: 100%; box-sizing: border-box; }
+  .toolbar { display: flex; gap: 0.5rem; align-items: center; }
+  .toolbar input { flex: 1; min-width: 0; }
+  dialog { width: min(24rem, 90vw); }
+  dialog h3 { margin-top: 0; }
+  dialog form { flex-direction: column; align-items: stretch; }
   button, select { font-size: 0.9rem; white-space: nowrap; }
   .banner { background: #fff6d6; border: 1px solid #e6d28a; padding: 0.5rem 0.75rem; margin: 0 0 1rem; display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
   /* `display: flex` would otherwise override the hidden attribute. */
@@ -30,19 +35,27 @@
 <body>
 <h1>stupid projects</h1>
 <div id="passkey-banner" class="banner" hidden></div>
-<input id="filter" type="search" placeholder="Filter projects" autocomplete="off">
+<div class="toolbar">
+  <input id="filter" type="search" placeholder="Filter projects" autocomplete="off">
+  <button id="new-project-open">New project</button>
+</div>
 <p class="actions"><label for="agent">Start sessions with</label>
   <select id="agent">
     <option value="claude">Claude Code</option>
     <option value="opencode">OpenCode</option>
   </select>
 </p>
-<h3>New project</h3>
-<form id="new-project">
-  <input id="new-project-name" placeholder="Folder name" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
-  <select id="new-project-instance" aria-label="Computer"></select>
-  <button id="new-project-submit" type="submit">Create and start session</button>
-</form>
+<dialog id="new-project-dialog">
+  <h3>New project</h3>
+  <form id="new-project">
+    <input id="new-project-name" placeholder="Folder name" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+    <select id="new-project-instance" aria-label="Computer"></select>
+    <div class="actions">
+      <button id="new-project-submit" type="submit">Create and start session</button>
+      <button id="new-project-cancel" type="button">Cancel</button>
+    </div>
+  </form>
+</dialog>
 <h2>Sessions</h2>
 <ul id="sessions"></ul>
 <h2>Projects</h2>
@@ -616,6 +629,9 @@ document.getElementById("add-connection").addEventListener("submit", async (even
     submit.disabled = false;
   }
 });
+const newProjectDialog = document.getElementById("new-project-dialog");
+document.getElementById("new-project-open").addEventListener("click", () => newProjectDialog.showModal());
+document.getElementById("new-project-cancel").addEventListener("click", () => newProjectDialog.close());
 document.getElementById("new-project").addEventListener("submit", async (event) => {
   event.preventDefault();
   const instance = instances.find((candidate) => candidate.id === document.getElementById("new-project-instance").value);
@@ -625,7 +641,10 @@ document.getElementById("new-project").addEventListener("submit", async (event) 
   submit.disabled = true;
   submit.textContent = "Creating…";
   try {
-    if (await startSession({ instance, path: "/api/projects", body: { name: input.value.trim() }, key: `${instance.id}:new-project` })) input.value = "";
+    if (await startSession({ instance, path: "/api/projects", body: { name: input.value.trim() }, key: `${instance.id}:new-project` })) {
+      input.value = "";
+      newProjectDialog.close();
+    }
   } finally {
     submit.disabled = false;
     submit.textContent = "Create and start session";

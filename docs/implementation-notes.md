@@ -326,3 +326,4 @@
 - The web page no longer has a section per computer. `Sessions` lists every online computer's live sessions, newest first, and `Projects` every computer's projects, most recently opened first, as stupid agent's chat list merges computers. With more than one computer, each row's details start with its computer's name, and the filter also matches it. A project is one row per computer, even when two computers have one with the same name, since its sessions and `New session` belong to that computer.
 - An offline computer's sessions are left out, since they may have ended; its projects stay from its last state, with `New session` disabled.
 - `Computers` lists each instance's status, errors and its `Sign in`, `Wake` and `Remove`, above `Add connection`.
+- `New project` is a button beside the filter that opens a modal `<dialog>` with the folder name and computer. It closes once the project is made; on an error it stays open with the name kept.
