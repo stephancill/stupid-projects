@@ -43,8 +43,13 @@
   <select id="new-project-instance" aria-label="Computer"></select>
   <button id="new-project-submit" type="submit">Create and start session</button>
 </form>
-<div id="instances"></div>
-<h2>Add connection</h2>
+<h2>Sessions</h2>
+<ul id="sessions"></ul>
+<h2>Projects</h2>
+<ul id="projects"></ul>
+<h2>Computers</h2>
+<ul id="computers"></ul>
+<h3>Add connection</h3>
 <p class="meta">Connect to stupid projects on another computer by its Tailscale name. It opens in a popup to sign in and approve the connection, which is saved in this browser.</p>
 <form id="add-connection">
   <input id="connection-address" placeholder="Tailscale name, like my-pc" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required>
@@ -351,6 +356,9 @@ const label = (instance) => {
   return instance.id === "local" ? `${name} · this computer` : name;
 };
 
+// The computer's name in a session's or project's row, when there is more than one computer.
+const computerName = (instance) => (instances.length > 1 ? instance.state?.host?.name ?? instance.address : null);
+
 const statusText = (instance) => {
   switch (instance.status) {
     case "live": return `Live · ${instance.address}`;
@@ -363,12 +371,15 @@ const statusText = (instance) => {
   }
 };
 
-const renderSessions = (instance) => {
-  const sessions = [...(instance.state?.sessions ?? [])].sort((a, b) => b.startedAt - a.startedAt);
+// Every online computer's sessions, newest first.
+const renderSessions = () => {
+  const sessions = instances.filter((instance) => instance.status === "live")
+    .flatMap((instance) => (instance.state?.sessions ?? []).map((session) => ({ instance, session })))
+    .sort((a, b) => b.session.startedAt - a.session.startedAt);
   if (sessions.length === 0) return [el("li", { className: "meta", textContent: "No active sessions" })];
-  return sessions.map((session) => {
+  return sessions.map(({ instance, session }) => {
     const isOpenCode = session.kind === "opencode";
-    const status = [isOpenCode ? "OpenCode" : session.kind, session.status, session.state, relativeTime(session.startedAt)].filter(Boolean).join(" · ");
+    const status = [computerName(instance), isOpenCode ? "OpenCode" : session.kind, session.status, session.state, relativeTime(session.startedAt)].filter(Boolean).join(" · ");
     const link = session.remoteURL
       ? el("a", { href: session.remoteURL, target: "_blank", rel: "noopener", textContent: "Open" })
       : session.kind === "background"
@@ -458,17 +469,21 @@ const resumeSession = async ({ instance, session, key }) => {
   else if (!window.open(result.url, "_blank", "noopener")) alert(`Open the session at ${result.url}`);
 };
 
-const renderProjects = (instance, query) => {
-  const counts = new Map();
-  for (const session of instance.state?.sessions ?? []) counts.set(session.cwd, (counts.get(session.cwd) ?? 0) + 1);
-  const projects = (instance.state?.projects ?? []).filter((project) =>
-    !query || project.name.toLowerCase().includes(query) || project.path.toLowerCase().includes(query));
+// Every computer's projects, most recently opened first. An offline computer's stay listed from its last state.
+const renderProjects = (query) => {
+  const projects = instances.flatMap((instance) => {
+    const counts = new Map();
+    if (instance.status === "live") for (const session of instance.state?.sessions ?? []) counts.set(session.cwd, (counts.get(session.cwd) ?? 0) + 1);
+    const name = computerName(instance)?.toLowerCase() ?? "";
+    return (instance.state?.projects ?? [])
+      .filter((project) => !query || project.name.toLowerCase().includes(query) || project.path.toLowerCase().includes(query) || name.includes(query))
+      .map((project) => ({ instance, project, count: counts.get(project.path) }));
+  }).sort((a, b) => (b.project.lastOpenedAt ?? 0) - (a.project.lastOpenedAt ?? 0));
   if (projects.length === 0) return [el("li", { className: "meta", textContent: query ? "No matching projects" : "No projects" })];
-  return projects.flatMap((project) => {
+  return projects.flatMap(({ instance, project, count }) => {
     const history = histories.get(`${instance.id}:${project.path}`);
     const key = `${instance.id}:spawn:${project.path}`;
-    const count = counts.get(project.path);
-    const meta = [project.path, project.lastOpenedAt && relativeTime(project.lastOpenedAt), count && `${count} active`]
+    const meta = [computerName(instance), project.path, project.lastOpenedAt && relativeTime(project.lastOpenedAt), count && `${count} active`]
       .filter(Boolean).join(" · ");
     return [el("li", { className: history ? "expanded" : "" },
       el("div", {},
@@ -544,18 +559,19 @@ const startSession = async ({ instance, path, body, key }) => {
   return result;
 };
 
+const renderComputers = () => instances.map((instance) => el("li", {},
+  el("div", {},
+    el("div", { textContent: label(instance) }),
+    el("div", { className: "meta", textContent: statusText(instance) }),
+    instance.state?.error && el("div", { className: "error", textContent: instance.state.error }),
+    instance.state?.openCodeError && el("div", { className: "error", textContent: instance.state.openCodeError })),
+  renderActions(instance)));
+
 const render = () => {
   const query = document.getElementById("filter").value.trim().toLowerCase();
-  document.getElementById("instances").replaceChildren(...instances.map((instance) => el("section", {},
-    el("h2", { textContent: label(instance) }),
-    el("div", { className: "meta", textContent: statusText(instance) }),
-    instance.state?.error && el("p", { className: "error", textContent: instance.state.error }),
-    instance.state?.openCodeError && el("p", { className: "error", textContent: instance.state.openCodeError }),
-    renderActions(instance),
-    instance.state && el("h3", { textContent: "Sessions" }),
-    instance.state && el("ul", {}, ...renderSessions(instance)),
-    instance.state && el("h3", { textContent: "Projects" }),
-    instance.state && el("ul", {}, ...renderProjects(instance, query)))));
+  document.getElementById("sessions").replaceChildren(...renderSessions());
+  document.getElementById("projects").replaceChildren(...renderProjects(query));
+  document.getElementById("computers").replaceChildren(...renderComputers());
 
   const select = document.getElementById("new-project-instance");
   const selected = select.value;

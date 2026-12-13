@@ -320,3 +320,9 @@
 - Claude Code: the list is the `models` of its `initialize` response, from a `claude --print` started only for that and kept for 10 minutes. A session's model is the one chosen here, else its transcript's last answer's (mapped from the full id to the list's name, such as `opus`, where it has one). A new process gets `--model`; a resumed one gets its last model when none is chosen, since Claude Code would otherwise start on its own choice. A running one gets a `set_model` control request when the model changes.
 - OpenCode: the enabled models from `/api/model`, not deprecated, with their provider's name from `/api/provider`. Ids are `<provider>/<model>` (a model's own id may have slashes). The session's model is its `model`, else `/api/model/default`. A new session is created with the model; an existing one switches with `POST /api/session/<id>/model` when it differs.
 - Checked 2026-12-12 against Claude Code 2.1.337 (14 models; a session's model from its transcript) and the OpenCode service (431 models; a session's and the default). Switching mid-turn is only tested against a fake.
+
+## 2026-12-13 (one list across computers)
+
+- The web page no longer has a section per computer. `Sessions` lists every online computer's live sessions, newest first, and `Projects` every computer's projects, most recently opened first, as stupid agent's chat list merges computers. With more than one computer, each row's details start with its computer's name, and the filter also matches it. A project is one row per computer, even when two computers have one with the same name, since its sessions and `New session` belong to that computer.
+- An offline computer's sessions are left out, since they may have ended; its projects stay from its last state, with `New session` disabled.
+- `Computers` lists each instance's status, errors and its `Sign in`, `Wake` and `Remove`, above `Add connection`.
