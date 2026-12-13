@@ -62,6 +62,8 @@ type claudeProcess struct {
 	streaming bool // text is being added to the last agent row
 	stopping  bool
 	requests  []*claudeRequest
+
+	remoteRequest string // the request that turns on Remote Control
 }
 
 // claudeRequest is a tool Claude Code asks to use, or questions it asks.
@@ -466,6 +468,7 @@ func (c *claudeChats) start(id string, args []string, folder string) (*claudePro
 	c.processes[id] = process
 	c.processMu.Unlock()
 	_ = process.write(map[string]any{"type": "control_request", "request_id": newUUID(), "request": map[string]any{"subtype": "initialize"}})
+	c.connectRemote(process, folder)
 	go func() {
 		c.read(process, stdout)
 		err := command.Wait()
@@ -494,6 +497,60 @@ func (p *claudeProcess) write(message any) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 	_, err = p.stdin.Write(append(data, '\n'))
+	return err
+}
+
+// connectRemote keeps the session on claude.ai while it runs here, in the Remote Control session it had if it had
+// one, so its link stays the same. Without it, closing the session where it ran before leaves it archived there.
+// The session isn't archived when this process ends.
+func (c *claudeChats) connectRemote(process *claudeProcess, folder string) {
+	request := map[string]any{"subtype": "remote_control", "enabled": true, "keep_session_on_exit": true}
+	if link := transcriptRemoteURL(process.id); link != "" {
+		request["reattach_session_id"] = strings.TrimPrefix(link, "https://claude.ai/code/")
+	} else if name := filepath.Base(folder); name != "." && name != string(filepath.Separator) {
+		request["name"] = name
+	}
+	process.remoteRequest = newUUID()
+	_ = process.write(map[string]any{"type": "control_request", "request_id": process.remoteRequest, "request": request})
+}
+
+var claudeLinksMu sync.Mutex
+
+func claudeLinksFile() string { return filepath.Join(dataDirectory(), "claude-links") }
+
+// savedClaudeLinks are the claude.ai links of sessions run here, by session, since Claude Code doesn't write them
+// to the transcript when it runs for a program. Each line is a session and its link,
+// and the last line of a session wins.
+func savedClaudeLinks() map[string]string {
+	claudeLinksMu.Lock()
+	defer claudeLinksMu.Unlock()
+	links := map[string]string{}
+	data, _ := os.ReadFile(claudeLinksFile())
+	for _, line := range strings.Split(string(data), "\n") {
+		if id, link, found := strings.Cut(line, " "); found && remoteURLPattern.MatchString(link) {
+			links[id] = link
+		}
+	}
+	return links
+}
+
+func saveClaudeLink(id, link string) error {
+	if !remoteURLPattern.MatchString(link) || savedClaudeLinks()[id] == link {
+		return nil
+	}
+	claudeLinksMu.Lock()
+	defer claudeLinksMu.Unlock()
+	if err := os.MkdirAll(dataDirectory(), 0o755); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(claudeLinksFile(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(id + " " + link + "\n")
+	if closed := file.Close(); err == nil {
+		err = closed
+	}
 	return err
 }
 
@@ -561,7 +618,15 @@ type claudeOutput struct {
 	Subtype   string  `json:"subtype"`
 	Parent    *string `json:"parent_tool_use_id"` // set for a subagent's
 	RequestID string  `json:"request_id"`
-	Request   struct {
+	Response  struct {
+		Subtype   string `json:"subtype"`
+		RequestID string `json:"request_id"`
+		Error     string `json:"error"`
+		Response  struct {
+			SessionURL string `json:"session_url"`
+		} `json:"response"`
+	} `json:"response"`
+	Request struct {
 		Subtype     string           `json:"subtype"`
 		Tool        string           `json:"tool_name"`
 		DisplayName string           `json:"display_name"`
@@ -678,6 +743,15 @@ func (c *claudeChats) handle(process *claudeProcess, message claudeOutput) {
 			c.ask(process, message)
 		} else {
 			_ = process.write(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": message.RequestID, "error": "Not supported"}})
+		}
+	case "control_response":
+		if message.Response.RequestID != process.remoteRequest {
+			return
+		}
+		if message.Response.Subtype != "success" {
+			logEvent(fmt.Sprintf("claude chat remote control failed id=%s error=%s", process.id, oneLine(message.Response.Error, 300)))
+		} else if err := saveClaudeLink(process.id, message.Response.Response.SessionURL); err != nil {
+			logEvent("claude chat link not saved error=" + err.Error())
 		}
 	case "control_cancel_request":
 		c.update(process, func(turn *chatTurn) { process.answered(message.RequestID) })

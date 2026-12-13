@@ -261,8 +261,12 @@ var transcriptIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{
 
 // transcriptRemoteURL is the last Remote Control URL in a session's transcript,
 // `~/.claude/projects/<any folder>/<sessionId>.jsonl`. Claude Code records it as a `system` `bridge_status` entry,
-// or, in a forked session, as a `remote_session_change` attachment. Only lines naming one of them are parsed.
+// or, in a forked session, as a `remote_session_change` attachment. Only lines naming one of them are parsed. A
+// session that ran here last has its link saved instead.
 func transcriptRemoteURL(sessionID string) string {
+	if link := savedClaudeLinks()[sessionID]; link != "" {
+		return link
+	}
 	if !transcriptIDPattern.MatchString(sessionID) {
 		return ""
 	}

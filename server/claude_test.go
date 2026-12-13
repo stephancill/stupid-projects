@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,6 +34,12 @@ func fakeClaude() {
 			}
 			_ = json.Unmarshal([]byte(line), &request)
 			say(`{"type":"control_response","response":{"subtype":"success","request_id":"` + request.ID + `","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Opus 5.5"},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5"},{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku 5.5"}]}}}`)
+		case strings.Contains(line, `"subtype":"remote_control"`):
+			var request struct {
+				ID string `json:"request_id"`
+			}
+			_ = json.Unmarshal([]byte(line), &request)
+			say(`{"type":"control_response","response":{"subtype":"success","request_id":"` + request.ID + `","response":{"session_url":"https://claude.ai/code/session_new","keeps_session_on_exit":true}}}`)
 		case strings.Contains(line, `"subtype":"set_model"`):
 			var request struct {
 				Request struct {
@@ -141,6 +148,33 @@ func TestClaudeTurn(t *testing.T) {
 		t.Errorf("after the end %+v", state)
 	}
 }
+
+func TestClaudeRemoteControl(t *testing.T) {
+	c, home := testClaude(t)
+	id, _, err := c.send(chatMessage{text: "please wait", folder: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "its link", func() bool { return transcriptRemoteURL(id) == "https://claude.ai/code/session_new" })
+
+	// Run again, it goes on in the same claude.ai session.
+	var written strings.Builder
+	process := &claudeProcess{id: id, stdin: nopWriteCloser{&written}}
+	c.connectRemote(process, home)
+	var line struct {
+		Request map[string]any `json:"request"`
+	}
+	if err := json.Unmarshal([]byte(written.String()), &line); err != nil {
+		t.Fatal(err)
+	}
+	if line.Request["reattach_session_id"] != "session_new" || line.Request["keep_session_on_exit"] != true || line.Request["name"] != nil {
+		t.Errorf("request %v", line.Request)
+	}
+}
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
 
 func TestClaudeEndings(t *testing.T) {
 	c, home := testClaude(t)

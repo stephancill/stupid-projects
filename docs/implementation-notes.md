@@ -327,3 +327,11 @@
 - An offline computer's sessions are left out, since they may have ended; its projects stay from its last state, with `New session` disabled.
 - `Computers` lists each instance's status, errors and its `Sign in`, `Wake` and `Remove`, above `Add connection`.
 - `New project` is a button beside the filter that opens a modal `<dialog>` with the folder name and computer. It closes once the project is made; on an error it stays open with the name kept.
+
+## 2026-12-13 (chats stay on claude.ai)
+
+- Sending a message to a background Claude Code session closes it there and resumes it in a `claude --print` run by stupid projects (`moveHere`). Closing it archived its Remote Control session on claude.ai, and `--print` has no Remote Control, so the chat disappeared from the claude.ai list. `--remote-control` does nothing with `--print`.
+- Each process the app starts now sends a `remote_control` control request after `initialize`: `enabled: true`, `keep_session_on_exit: true` (the claude.ai session isn't archived when the process ends) and either `reattach_session_id` (the `session_…` part of the session's last link, which keeps the same link) or, for a session without one, `name` (the folder's name). The answer's `response.session_url` is the link. A failed request is logged.
+- Claude Code doesn't write that link to the transcript when it runs with `--print`, so the app saves it in `claude-links` in its data folder (a line per session and link, the last one wins). `transcriptRemoteURL` checks that file first, so the session list and the next run find it.
+- Turns started from claude.ai come out of the same process, and show as a turn Claude Code started by itself, as when something it left running finishes; the message that started one only shows once its transcript is written.
+- Checked 2026-12-13 with Claude Code 2.1.337: the request answers with a link in `--print` mode, and `reattach_session_id` with `keep_session_on_exit` connects to the same link again.
