@@ -28,7 +28,8 @@ type pastSession struct {
 	Project   string `json:"project"`
 	UpdatedAt int64  `json:"updatedAt"` // Unix milliseconds
 
-	transcript string // Claude Code's file; its title and preview are read only for the sessions on a page
+	transcript string // Claude Code's file
+	modified   int64  // its modification time, Unix milliseconds
 }
 
 const (
@@ -66,7 +67,14 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 		for _, t := range folder.transcripts {
 			id := strings.TrimSuffix(filepath.Base(t.path), ".jsonl")
 			if transcriptIDPattern.MatchString(id) {
-				all = append(all, pastSession{Agent: "claude", ID: id, Path: folder.path, UpdatedAt: t.modified.UnixMilli(), transcript: t.path})
+				modified := t.modified.UnixMilli()
+				// An open session writes to its transcript without anything being said, so a session is as old as its
+				// last message. The file's time is used only when its start and end have no message.
+				updated := modified
+				if said := readTranscript(t.path, modified).said; said > 0 {
+					updated = said
+				}
+				all = append(all, pastSession{Agent: "claude", ID: id, Path: folder.path, UpdatedAt: updated, transcript: t.path, modified: modified})
 			}
 		}
 	}
@@ -101,7 +109,7 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 			continue
 		}
 		if session.Agent == "claude" {
-			details := readTranscript(session.transcript, session.UpdatedAt)
+			details := readTranscript(session.transcript, session.modified)
 			if details.title == "" || details.script && !isOwnClaudeChat(session.ID) {
 				continue
 			}
@@ -127,7 +135,8 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 
 type transcriptDetails struct {
 	title, preview string
-	script         bool // a script ran it, or this server did
+	script         bool  // a script ran it, or this server did
+	said           int64 // when the last message was written, Unix milliseconds, or zero
 	modified       int64
 }
 
@@ -136,7 +145,7 @@ var (
 	transcriptDetailsCache = map[string]transcriptDetails{}
 )
 
-// readTranscript finds a session's title and last message. Claude Code rewrites the title and last prompt at the
+// readTranscript finds a session's title and last message, and when that was. Claude Code rewrites the title and last prompt at the
 // end of the file as it goes, so the start and end are enough of a file that can reach tens of MB.
 func readTranscript(path string, modified int64) transcriptDetails {
 	transcriptDetailsMu.Lock()
@@ -181,6 +190,7 @@ func parseTranscript(path string) transcriptDetails {
 	}
 	// Lines cut off where a part starts or ends don't parse and are skipped.
 	var custom, generated, first, lastPrompt, reply, entrypoint string
+	var lastAt int64
 	for _, part := range [][]byte{head, tail} {
 		for _, line := range bytes.Split(part, []byte("\n")) {
 			if !bytes.Contains(line, []byte(`-title"`)) && !bytes.Contains(line, []byte(`"last-prompt"`)) &&
@@ -195,6 +205,7 @@ func parseTranscript(path string) transcriptDetails {
 				Entrypoint  string `json:"entrypoint"`
 				IsMeta      bool   `json:"isMeta"`
 				IsSidechain bool   `json:"isSidechain"`
+				Timestamp   string `json:"timestamp"`
 				Message     struct {
 					Content json.RawMessage `json:"content"`
 				} `json:"message"`
@@ -204,6 +215,11 @@ func parseTranscript(path string) transcriptDetails {
 			}
 			if entry.Entrypoint != "" {
 				entrypoint = entry.Entrypoint
+			}
+			if entry.Type == "user" || entry.Type == "assistant" {
+				if at, err := time.Parse(time.RFC3339Nano, entry.Timestamp); err == nil && at.UnixMilli() > lastAt {
+					lastAt = at.UnixMilli()
+				}
 			}
 			switch entry.Type {
 			case "custom-title":
@@ -232,6 +248,7 @@ func parseTranscript(path string) transcriptDetails {
 		preview: firstNonEmpty(oneLine(reply, 200), oneLine(lastPrompt, 200), oneLine(first, 200)),
 	}
 	details.script = strings.HasPrefix(entrypoint, "sdk")
+	details.said = lastAt
 	return details
 }
 

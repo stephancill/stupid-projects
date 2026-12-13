@@ -88,3 +88,26 @@ func TestTranscriptDetails(t *testing.T) {
 		}
 	}
 }
+
+// An open session keeps writing to its transcript, so a session is ordered by its last message, not the file's time.
+func TestHistoryOrdersByLastMessage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	hourAgo := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	writeTranscript(t, home, "/code/app", sessionID(1), 0,
+		`{"type":"assistant","timestamp":"`+hourAgo+`","message":{"content":"done"}}`,
+		`{"type":"system","subtype":"away_summary","timestamp":"`+time.Now().UTC().Format(time.RFC3339Nano)+`"}`,
+		`{"type":"last-prompt","lastPrompt":"first prompt"}`)
+	writeTranscript(t, home, "/code/app", sessionID(2), 30*time.Minute)
+	page, _, err := history("", "", 10, nil)
+	if err != nil || len(page) != 2 {
+		t.Fatalf("got %+v, %v", page, err)
+	}
+	if page[0].ID != sessionID(2) || page[1].ID != sessionID(1) {
+		t.Errorf("order %s, %s", page[0].ID, page[1].ID)
+	}
+	if want := time.Now().Add(-time.Hour).UnixMilli(); page[1].UpdatedAt < want-1000 || page[1].UpdatedAt > want+1000 {
+		t.Errorf("updatedAt %d, want about %d", page[1].UpdatedAt, want)
+	}
+}
