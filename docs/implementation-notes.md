@@ -48,7 +48,7 @@
 ## 2026-10-16
 
 - Claude Code projects are now listed alongside OpenCode projects. They are read from `~/.claude/projects/<encoded-cwd>/*.jsonl`.
-- Claude encodes the project cwd in the folder name by replacing every non-alphanumeric character with `-`, which is lossy. The real path is recovered by scanning the first 256 KB of each transcript (newest first) for a JSON line whose `cwd` re-encodes to the folder name. Folders with no matching `cwd` are skipped and logged.
+- Claude encodes the project cwd in the folder name by replacing every non-alphanumeric character with `-`, which is lossy. The real path is recovered by scanning the first 16 MB of each transcript (newest first) for a JSON line whose `cwd` re-encodes to the folder name. Lines longer than 64 KB are skipped, not the end of the search: a first message with screenshots is a line of megabytes, and stopping there made the chat's folder look missing, so it couldn't be resumed. Folders with no matching `cwd` are skipped and logged.
 - A Claude project's last activity time is the newest transcript file modification date in its folder.
 - OpenCode and Claude projects are merged by exact path (keeping the most recent time and any OpenCode `name`), sorted by recency, and capped at 30 as before.
 - The empty-state label is now `No Projects`. The `Run opencode on Open` toggle still applies to every project, including Claude ones.

@@ -181,30 +181,44 @@ func claudeFolders() []claudeFolder {
 	return found
 }
 
-// claudeWorkingDirectory scans the first 256 KB of a transcript for a `cwd` that encodes to the folder name.
+// claudeWorkingDirectory searches the start of a transcript for a `cwd` that encodes to the folder name.
 func claudeWorkingDirectory(path, encodedName string) string {
 	file, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(io.LimitReader(file, 256*1024))
-	scanner.Buffer(make([]byte, 0, 64*1024), 256*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if !strings.Contains(string(line), `"cwd"`) {
+	// A line can hold images and be megabytes long, as the first one is when the first message has screenshots, so
+	// lines too long for the buffer are skipped rather than ending the search.
+	reader := bufio.NewReaderSize(io.LimitReader(file, claudeCwdSearch), 64*1024)
+	for {
+		line, err := reader.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			for err == bufio.ErrBufferFull {
+				_, err = reader.ReadSlice('\n')
+			}
+			if err != nil {
+				return ""
+			}
 			continue
 		}
-		var object struct {
-			Cwd string `json:"cwd"`
+		if bytes.Contains(line, []byte(`"cwd"`)) {
+			var object struct {
+				Cwd string `json:"cwd"`
+			}
+			// A line cut off at the read limit fails to parse and is skipped.
+			if json.Unmarshal(line, &object) == nil && object.Cwd != "" && filepath.IsAbs(object.Cwd) && encodeClaudeProjectName(object.Cwd) == encodedName {
+				return object.Cwd
+			}
 		}
-		// A line cut off at the read limit fails to parse and is skipped.
-		if json.Unmarshal(line, &object) == nil && object.Cwd != "" && filepath.IsAbs(object.Cwd) && encodeClaudeProjectName(object.Cwd) == encodedName {
-			return object.Cwd
+		if err != nil {
+			return ""
 		}
 	}
-	return ""
 }
+
+// claudeCwdSearch is how much of a transcript is searched for its working directory.
+const claudeCwdSearch = 16 << 20
 
 // encodeClaudeProjectName matches Claude Code's encoding, which replaces each UTF-16 code unit that is not an
 // ASCII letter or digit with `-` (`C:\Users\me` becomes `C--Users-me`).
