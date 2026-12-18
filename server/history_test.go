@@ -127,3 +127,32 @@ func TestHistoryPassesOverProjectName(t *testing.T) {
 		t.Errorf("titles %q, %q", page[0].Title, page[1].Title)
 	}
 }
+
+func TestHistoryUsesMadeTitles(t *testing.T) {
+	c, home := testClaude(t)
+	writeTranscript(t, home, "/code/app", sessionID(1), 0, `{"type":"ai-title","aiTitle":"app"}`, `{"type":"assistant","message":{"content":[{"type":"text","text":"an answer"}]}}`)
+	writeTranscript(t, home, "/code/app", sessionID(2), time.Minute, `{"type":"custom-title","customTitle":"chosen"}`, `{"type":"assistant","message":{"content":[{"type":"text","text":"an answer"}]}}`)
+	writeTranscript(t, home, "/code/app", sessionID(3), 2*time.Minute)
+	var asked []string
+	c.makeTitle = func(chat string) (string, error) {
+		asked = append(asked, chat)
+		return "Made title", nil
+	}
+	for n := 1; n <= 3; n++ {
+		c.titleLater(sessionID(n))
+	}
+	waitFor(t, "the title", func() bool { return claudeTitles()[sessionID(1)] != "" })
+	if len(asked) != 1 || asked[0] != "User: first prompt\n\nAssistant: an answer" {
+		t.Errorf("asked %q", asked)
+	}
+	if titles := claudeTitles(); len(titles) != 1 {
+		t.Errorf("titled %v", titles)
+	}
+	page, _, err := history("", "", 10, nil)
+	if err != nil || len(page) != 3 {
+		t.Fatalf("got %+v, %v", page, err)
+	}
+	if page[0].Title != "Made title" || page[1].Title != "chosen" || page[2].Title != "first prompt" {
+		t.Errorf("titles %q, %q, %q", page[0].Title, page[1].Title, page[2].Title)
+	}
+}

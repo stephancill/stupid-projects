@@ -39,6 +39,7 @@ type claudeChats struct {
 
 	modelCache claudeModelCache
 	contexts   claudeContexts
+	makeTitle  func(chat string) (string, error)
 }
 
 type claudeAgent struct {
@@ -96,6 +97,7 @@ func newClaudeChats() *claudeChats {
 		paths:     map[string]string{},
 		images:    map[string][]byte{},
 		contexts:  claudeContexts{usages: map[string]claudeSizedUsage{}, windows: map[string]claudeWindow{}},
+		makeTitle: makeClaudeTitle,
 	}
 	c.close = closeClaudeAgent
 	return c
@@ -831,6 +833,9 @@ func (c *claudeChats) handle(process *claudeProcess, message claudeOutput) {
 		time.Sleep(400 * time.Millisecond)
 		c.finish(process.id, turn, failure)
 		process.idle.Reset(c.idleAfter)
+		if failure == "" {
+			c.titleLater(process.id)
+		}
 	}
 }
 

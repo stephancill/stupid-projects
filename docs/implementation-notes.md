@@ -355,6 +355,13 @@
 - In the session list, a Claude Code session whose title equals its project name shows its generated title (or first prompt) instead, which fixes sessions started before this change. OpenCode sessions named that way keep the name: there is nothing else to show.
 - OpenCode's placeholder title (`New session - <ISO time>`, `Child session - …`) is listed as empty, so the session shows as its project until OpenCode titles it.
 
+## 2026-12-18 (titles for chats run here)
+
+- Claude Code doesn't generate a title (`ai-title`) for sessions run with `--print`, which is how chats from clients run (`claudeChats`). The only `ai-title` such a transcript gets is the folder name, written when Remote Control attaches, and the list already passes over that. So these chats were named after their first message.
+- After a chat's turn ends without an error, if it has no title yet, the server asks Haiku for one in the background: `claude --print --model haiku --no-session-persistence --tools "" --setting-sources "" --system-prompt <prompt> "User: <first message>\n\nAssistant: <first answer>"`, each part up to 1,500 characters, run from the temporary folder. It took about 3 seconds on the Mac. `--no-session-persistence` keeps it out of `~/.claude/projects`, and `--setting-sources ""` keeps the user's hooks and settings out of it.
+- Titles are kept in `claude-titles` in the data folder, a JSON object by session id, written atomically. The transcript is not changed. A failure is logged (`claude chat title failed`) and tried again after the next turn. An agent's chat (`<session>/<agent>`) and a session with a `custom-title` aren't titled.
+- In the session list a made title comes after a `custom-title` and before Claude Code's `ai-title` and the first message. Sessions from before this change get a title after their next turn here.
+
 ## 2026-12-28 (context in Claude Code chats)
 
 - A Claude Code chat's state (`GET /api/chats/claude/events`) has `context: { used, window? }` in tokens, which stupid agent shows around the model menu (`server/claude_context.go`). It's missing before the session's first answer, for its agents' own chats, and for OpenCode and Hermes.

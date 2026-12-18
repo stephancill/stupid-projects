@@ -95,6 +95,7 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 		names[pathKey(p.Path)] = p.displayName()
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].before(all[j].UpdatedAt, all[j].ID) })
+	made := claudeTitles()
 	page := []pastSession{}
 	for _, session := range all {
 		if path != "" && pathKey(session.Path) != pathKey(path) {
@@ -115,6 +116,10 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 				continue
 			}
 			session.Title, session.Preview, unnamed = details.title, details.preview, details.unnamed
+			// Claude Code doesn't title the chats run here, so they're given one (see claude_titles.go).
+			if made := made[session.ID]; made != "" && details.custom == "" {
+				session.Title, unnamed = made, made
+			}
 		}
 		if len(page) == limit {
 			last := page[len(page)-1]
@@ -146,6 +151,9 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 
 type transcriptDetails struct {
 	title, preview string
+	custom         string // the title given in Claude Code
+	first          string // the first message
+	firstReply     string // the first answer to it
 	// The title without the one it was given, for when it was given the project's name.
 	unnamed  string
 	script   bool  // a script ran it, or this server did
@@ -202,7 +210,7 @@ func parseTranscript(path string) transcriptDetails {
 		tail = tail[:n]
 	}
 	// Lines cut off where a part starts or ends don't parse and are skipped.
-	var custom, generated, first, lastPrompt, reply, entrypoint string
+	var custom, generated, first, firstReply, lastPrompt, reply, entrypoint string
 	var lastAt int64
 	for _, part := range [][]byte{head, tail} {
 		for _, line := range bytes.Split(part, []byte("\n")) {
@@ -252,6 +260,9 @@ func parseTranscript(path string) transcriptDetails {
 			case "assistant":
 				if said := messageText(entry.Message.Content); said != "" {
 					reply = said
+					if firstReply == "" && first != "" {
+						firstReply = said
+					}
 				}
 			}
 		}
@@ -261,6 +272,7 @@ func parseTranscript(path string) transcriptDetails {
 		unnamed: firstNonEmpty(oneLine(generated, 100), oneLine(first, 100), oneLine(lastPrompt, 100)),
 		preview: firstNonEmpty(oneLine(reply, 200), oneLine(lastPrompt, 200), oneLine(first, 200)),
 	}
+	details.custom, details.first, details.firstReply = custom, first, firstReply
 	details.script = strings.HasPrefix(entrypoint, "sdk")
 	details.said = lastAt
 	return details
