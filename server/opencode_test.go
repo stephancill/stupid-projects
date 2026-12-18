@@ -34,3 +34,11 @@ func TestOpenCodeSessionMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenCodeTitle(t *testing.T) {
+	for title, want := range map[string]string{"New session - 2026-12-18T04:43:00.123Z": "", "Child session - 2026-12-18T04:43:00.123Z": "", "Fix the list": "Fix the list"} {
+		if got := openCodeTitle(title); got != want {
+			t.Errorf("%q: got %q", title, got)
+		}
+	}
+}

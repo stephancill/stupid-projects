@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -144,7 +145,11 @@ func openCodeSession(directory, title, message string) (string, string, error) {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	body := map[string]any{"title": title, "location": map[string]any{"directory": directory}}
+	body := map[string]any{"location": map[string]any{"directory": directory}}
+	// Without a title, OpenCode names the session from its first message.
+	if title != "" {
+		body["title"] = title
+	}
 	connection, err := openCodeCall(true, http.MethodPost, "/api/session", body, &created)
 	if err != nil {
 		return "", "", fmt.Errorf("creating the OpenCode session failed: %w", err)
@@ -245,7 +250,7 @@ func openCodeHistory() ([]pastSession, error) {
 	var sessions []pastSession
 	for _, s := range list.Data {
 		sessions = append(sessions, pastSession{
-			Agent: "opencode", ID: s.ID, Title: oneLine(s.Title, 100),
+			Agent: "opencode", ID: s.ID, Title: oneLine(openCodeTitle(s.Title), 100),
 			Path: filepath.Clean(s.Location.Directory), UpdatedAt: int64(s.Time.Updated),
 		})
 	}
@@ -330,3 +335,13 @@ type openCodeStatusError struct {
 }
 
 func (e *openCodeStatusError) Error() string { return e.message }
+
+var openCodeDefaultTitle = regexp.MustCompile(`^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$`)
+
+// openCodeTitle is a session's title, or empty while it has OpenCode's placeholder.
+func openCodeTitle(title string) string {
+	if openCodeDefaultTitle.MatchString(title) {
+		return ""
+	}
+	return title
+}

@@ -111,3 +111,19 @@ func TestHistoryOrdersByLastMessage(t *testing.T) {
 		t.Errorf("updatedAt %d, want about %d", page[1].UpdatedAt, want)
 	}
 }
+
+// A session started without a message was named after its project; Claude Code's own title shows instead.
+func TestHistoryPassesOverProjectName(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	writeTranscript(t, home, "/code/app", sessionID(1), 0, `{"type":"custom-title","customTitle":"app"}`, `{"type":"ai-title","aiTitle":"generated"}`)
+	writeTranscript(t, home, "/code/app", sessionID(2), time.Minute, `{"type":"custom-title","customTitle":"chosen"}`, `{"type":"ai-title","aiTitle":"generated"}`)
+	page, _, err := history("", "", 10, nil)
+	if err != nil || len(page) != 2 {
+		t.Fatalf("got %+v, %v", page, err)
+	}
+	if page[0].Title != "generated" || page[1].Title != "chosen" {
+		t.Errorf("titles %q, %q", page[0].Title, page[1].Title)
+	}
+}

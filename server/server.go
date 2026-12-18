@@ -487,14 +487,16 @@ type sessionStart struct {
 // OpenCode: a session in opencode2's background service, answered with a link to it in OpenCode's web app.
 func (s *server) spawnSession(w http.ResponseWriter, start sessionStart, failurePrefix string) {
 	agent := start.agent
-	path, name, err := projectFolder(start.path)
+	path, _, err := projectFolder(start.path)
 	if err != nil {
 		chatFailure(w, err)
 		return
 	}
 	message := strings.TrimSpace(start.message)
-	if title := oneLine(message, 60); title != "" && !strings.HasPrefix(title, "-") {
-		name = title
+	// Without a message the agent names the session itself, from the first one it gets.
+	name := oneLine(message, 60)
+	if strings.HasPrefix(name, "-") {
+		name = ""
 	}
 	if agent == "opencode" {
 		id, link, err := openCodeSession(path, name, message)
@@ -506,7 +508,10 @@ func (s *server) spawnSession(w http.ResponseWriter, start sessionStart, failure
 		writeJSON(w, http.StatusOK, map[string]any{"id": id, "path": path, "url": link})
 		return
 	}
-	args := []string{"--bg", "--remote-control", name, "--name", name}
+	args := []string{"--bg", "--remote-control"}
+	if name != "" {
+		args = append(args, name, "--name", name)
+	}
 	if message != "" {
 		args = append(args, "--", message)
 	}

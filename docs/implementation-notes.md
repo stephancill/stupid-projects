@@ -347,3 +347,10 @@
 - Each source is paged, 200 at a time, until a page has fewer (pinned sessions, which come after every page, don't count). Hermes' `has_more` can't be trusted: it said false with more to come. It used to stop at 200 per source, which Telegram's 198 was about to pass.
 - A Hermes session's preview is its last message, the user's or Hermes' (without `MEDIA:` lines), as for the other agents. Hermes' own `preview` is the first message, which repeated the title. Only the page being returned is asked about, ten messages per session in parallel, and each is kept until the session is active again.
 - Checked 2026-12-18 against Hermes on the Pi: 212 conversations listed, previews from their last messages, a page of 30 in about 1.4 seconds the first time.
+
+## 2026-12-18 (session titles)
+
+- A session started without a message is no longer named after its project. Claude Code runs as `claude --bg --remote-control` (no name, no `--name`) and OpenCode's session is created without a `title`, so each agent titles the session itself from its first message. With a message, its first line (up to 60 characters) is still the title. Before, the project name stuck: a `custom-title` wins over Claude Code's `ai-title`, and OpenCode doesn't title a session that was given one. The app hides the `project /` prefix when it matches the title, so these chats showed only the project name.
+- Resuming a terminal-only session passes `--remote-control <title>` only when the transcript has a title; it no longer falls back to the project name.
+- In the session list, a Claude Code session whose title equals its project name shows its generated title (or first prompt) instead, which fixes sessions started before this change. OpenCode sessions named that way keep the name: there is nothing else to show.
+- OpenCode's placeholder title (`New session - <ISO time>`, `Child session - …`) is listed as empty, so the session shows as its project until OpenCode titles it.

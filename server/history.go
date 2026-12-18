@@ -108,12 +108,13 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 		if cursor != "" && (session.before(afterTime, afterID) || session.UpdatedAt == afterTime && session.ID == afterID) {
 			continue
 		}
+		unnamed := ""
 		if session.Agent == "claude" {
 			details := readTranscript(session.transcript, session.modified)
 			if details.title == "" || details.script && !isOwnClaudeChat(session.ID) {
 				continue
 			}
-			session.Title, session.Preview = details.title, details.preview
+			session.Title, session.Preview, unnamed = details.title, details.preview, details.unnamed
 		}
 		if len(page) == limit {
 			last := page[len(page)-1]
@@ -128,6 +129,10 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 		if session.Project == "" {
 			session.Project = project{Path: session.Path}.displayName()
 		}
+		// Sessions started without a message used to be named after their project, which hid Claude Code's title.
+		if session.Title == session.Project && unnamed != "" {
+			session.Title = unnamed
+		}
 		if session.Title == "" {
 			session.Title = session.Project
 		}
@@ -141,9 +146,11 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 
 type transcriptDetails struct {
 	title, preview string
-	script         bool  // a script ran it, or this server did
-	said           int64 // when the last message was written, Unix milliseconds, or zero
-	modified       int64
+	// The title without the one it was given, for when it was given the project's name.
+	unnamed  string
+	script   bool  // a script ran it, or this server did
+	said     int64 // when the last message was written, Unix milliseconds, or zero
+	modified int64
 }
 
 var (
@@ -251,6 +258,7 @@ func parseTranscript(path string) transcriptDetails {
 	}
 	details := transcriptDetails{
 		title:   firstNonEmpty(oneLine(custom, 100), oneLine(generated, 100), oneLine(first, 100), oneLine(lastPrompt, 100)),
+		unnamed: firstNonEmpty(oneLine(generated, 100), oneLine(first, 100), oneLine(lastPrompt, 100)),
 		preview: firstNonEmpty(oneLine(reply, 200), oneLine(lastPrompt, 200), oneLine(first, 200)),
 	}
 	details.script = strings.HasPrefix(entrypoint, "sdk")
@@ -406,11 +414,11 @@ func (s *server) resumeClaudeSession(sessionID string) (string, string, error) {
 	}
 	args := []string{"--bg", "--resume", sessionID}
 	if background == "" {
-		name := readTranscript(transcriptPath, newest.UnixMilli()).title
-		if name == "" || strings.HasPrefix(name, "-") {
-			name = project{Path: path}.displayName()
+		args = append(args, "--remote-control")
+		// Without a name, Claude Code names it.
+		if name := readTranscript(transcriptPath, newest.UnixMilli()).title; name != "" && !strings.HasPrefix(name, "-") {
+			args = append(args, name)
 		}
-		args = append(args, "--remote-control", name)
 	}
 	result := runClaude(args, path)
 	if match := backgroundedPattern.FindStringSubmatch(result.output); match != nil {
