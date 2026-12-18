@@ -385,6 +385,60 @@ func (c *claudeChats) moveHere(id string, takeOver bool) error {
 	}
 }
 
+// delete removes a session's transcripts, from every folder it worked in, and what Claude Code keeps beside them
+// (its agents' transcripts and large tool results). A session working here or open elsewhere is refused.
+func (c *claudeChats) delete(id string) error {
+	if !transcriptIDPattern.MatchString(id) {
+		return &requestError{http.StatusBadRequest, "Only a chat, not one of its agents, can be deleted"}
+	}
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	c.processMu.Lock()
+	process := c.processes[id]
+	c.processMu.Unlock()
+	if process != nil {
+		c.mu.Lock()
+		busy := process.turn != nil && !process.turn.ended
+		c.mu.Unlock()
+		if busy || c.hasWorkingAgents(id) {
+			return &requestError{http.StatusConflict, "Claude is working in this chat. Stop it first."}
+		}
+		c.forget(process)
+		process.idle.Stop()
+		_ = process.stdin.Close()
+	}
+	agents, err := c.agents()
+	if err != nil {
+		return err
+	}
+	for _, agent := range agents {
+		if agent.SessionID == id && agent.PID != 0 {
+			return &requestError{http.StatusConflict, "This chat is open in Claude Code on " + hostName() + ". Close it there first."}
+		}
+	}
+	home, _ := os.UserHomeDir()
+	transcripts, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", id+".jsonl"))
+	if len(transcripts) == 0 {
+		return &requestError{http.StatusNotFound, "That chat no longer exists"}
+	}
+	for _, transcript := range transcripts {
+		if err := os.Remove(transcript); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(strings.TrimSuffix(transcript, ".jsonl")); err != nil {
+			return err
+		}
+	}
+	c.processMu.Lock()
+	delete(c.paths, id)
+	c.processMu.Unlock()
+	c.mu.Lock()
+	delete(c.turns, id)
+	c.mu.Unlock()
+	c.dropImages(id)
+	return nil
+}
+
 // claudeFolderOf is the folder a transcript's session works in, which Claude Code must be resumed from.
 func claudeFolderOf(transcript string) string {
 	return claudeWorkingDirectory(transcript, filepath.Base(filepath.Dir(transcript)))

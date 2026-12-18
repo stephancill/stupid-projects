@@ -117,6 +117,9 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 		}
 		if len(page) == limit {
 			last := page[len(page)-1]
+			if hermes != nil {
+				hermes.previews(page)
+			}
 			return page, fmt.Sprintf("%d_%s", last.UpdatedAt, last.ID), nil
 		}
 		if session.Project == "" {
@@ -129,6 +132,9 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 			session.Title = session.Project
 		}
 		page = append(page, session)
+	}
+	if hermes != nil {
+		hermes.previews(page)
 	}
 	return page, "", nil
 }

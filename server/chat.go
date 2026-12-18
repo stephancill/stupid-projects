@@ -27,6 +27,11 @@ type chatAdapter interface {
 	state(id string) chatState
 }
 
+// chatDeleter is an adapter whose sessions can be deleted, with their messages, for good.
+type chatDeleter interface {
+	delete(id string) error
+}
+
 // chatMessage is a message to send.
 type chatMessage struct {
 	id, text string // an empty id is a new session
@@ -184,6 +189,20 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{})
+	case "POST delete":
+		deleter, deletes := adapter.(chatDeleter)
+		if !deletes {
+			text(w, http.StatusNotImplemented, "This agent's chats can't be deleted from here")
+			return
+		}
+		err := deleter.delete(id)
+		logEvent(fmt.Sprintf("chat delete agent=%s id=%s error=%v", agent, id, err))
+		if err != nil {
+			chatFailure(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{})
+		go s.refresh()
 	case "POST answer":
 		if err := adapter.answer(id, request.Request, request.Choice); err != nil {
 			chatFailure(w, err)

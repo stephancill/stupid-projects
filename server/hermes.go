@@ -34,6 +34,15 @@ type hermesChats struct {
 	listMu   sync.Mutex
 	listed   []pastSession
 	listedAt time.Time
+
+	saidMu sync.Mutex
+	said   map[string]hermesSaid // the last thing said in each session, by id
+}
+
+// hermesSaid is a session's last message, as of when the session was last active.
+type hermesSaid struct {
+	asOf int64
+	text string
 }
 
 func newHermesChats(endpoint func() (string, string)) *hermesChats {
@@ -138,8 +147,18 @@ func (h *hermesChats) call(method, path string, body, value any) error {
 	return json.Unmarshal(data, value)
 }
 
-// hermesSources are the sessions that are conversations, rather than scheduled jobs.
-var hermesSources = []string{"telegram", "api_server", "webhook", "cli"}
+// hermesSources are where Hermes' conversations come from: its messaging platforms, its API (this server and its
+// browser and desktop clients) and its terminals. Scheduled jobs (cron), scripted runs (oneshot) and delegated work
+// (kanban) are left out. Each source is asked for separately, since listing every session at once is slow with
+// thousands of scheduled runs.
+var hermesSources = []string{
+	"telegram", "discord", "whatsapp", "whatsapp_cloud", "slack", "signal", "mattermost", "matrix", "email", "sms",
+	"bluebubbles", "relay", "webhook", "msgraph_webhook", "api_server", "hermes_browser", "dashboard", "desktop",
+	"cli", "tui", "gui", "local",
+}
+
+// hermesListPage is the most sessions Hermes lists at once.
+const hermesListPage = 200
 
 func (h *hermesChats) history() ([]pastSession, error) {
 	h.listMu.Lock()
@@ -148,50 +167,159 @@ func (h *hermesChats) history() ([]pastSession, error) {
 		return h.listed, nil
 	}
 	var sessions []pastSession
+	seen := map[string]bool{}
 	for _, source := range hermesSources {
-		var list struct {
-			Data []struct {
-				ID         string   `json:"id"`
-				Title      *string  `json:"title"`
-				Preview    *string  `json:"preview"`
-				StartedAt  float64  `json:"started_at"`
-				LastActive *float64 `json:"last_active"`
-				Messages   int      `json:"message_count"`
-				Internal   bool     `json:"is_internal_child"`
-			} `json:"data"`
-		}
-		if err := h.call(http.MethodGet, "/api/sessions?limit=200&source="+source, nil, &list); err != nil {
-			return nil, err
-		}
-		for _, s := range list.Data {
-			if s.Internal || s.Messages == 0 || !chatIDPattern.MatchString(s.ID) {
-				continue
+	pages:
+		for offset := 0; ; offset += hermesListPage {
+			var list struct {
+				Data []struct {
+					ID         string   `json:"id"`
+					Title      *string  `json:"title"`
+					Preview    *string  `json:"preview"`
+					StartedAt  float64  `json:"started_at"`
+					LastActive *float64 `json:"last_active"`
+					Messages   int      `json:"message_count"`
+					Internal   bool     `json:"is_internal_child"`
+					Pinned     bool     `json:"pinned"`
+				} `json:"data"`
 			}
-			updated := s.StartedAt
-			if s.LastActive != nil {
-				updated = *s.LastActive
+			if err := h.call(http.MethodGet, fmt.Sprintf("/api/sessions?limit=%d&offset=%d&source=%s", hermesListPage, offset, source), nil, &list); err != nil {
+				return nil, err
 			}
-			title, preview := "", ""
-			if s.Title != nil {
-				title = *s.Title
-			}
-			if s.Preview != nil {
-				preview = *s.Preview
-				// Hermes cuts previews short, so the note of a file may not be whole.
-				if strings.HasPrefix(preview, "[The user sent an image") {
-					preview = "Image"
-				} else if strings.HasPrefix(preview, "[The user sent a file") {
-					preview = "File"
+			// Pinned sessions come with every page, after it. Hermes' has_more can be wrong, so a full page means more.
+			windowed := 0
+			for _, s := range list.Data {
+				if !s.Pinned {
+					windowed++
 				}
+				if seen[s.ID] || s.Internal || s.Messages == 0 || !chatIDPattern.MatchString(s.ID) {
+					continue
+				}
+				seen[s.ID] = true
+				updated := s.StartedAt
+				if s.LastActive != nil {
+					updated = *s.LastActive
+				}
+				title, preview := "", ""
+				if s.Title != nil {
+					title = *s.Title
+				}
+				if s.Preview != nil {
+					preview = *s.Preview
+					// Hermes cuts previews short, so the note of a file may not be whole.
+					if strings.HasPrefix(preview, "[The user sent an image") {
+						preview = "Image"
+					} else if strings.HasPrefix(preview, "[The user sent a file") {
+						preview = "File"
+					}
+				}
+				sessions = append(sessions, pastSession{
+					Agent: "hermes", ID: s.ID, Title: firstNonEmpty(oneLine(title, 100), oneLine(preview, 100), "Hermes"),
+					Preview: oneLine(preview, 200), Project: "Hermes", UpdatedAt: int64(updated * 1000),
+				})
 			}
-			sessions = append(sessions, pastSession{
-				Agent: "hermes", ID: s.ID, Title: firstNonEmpty(oneLine(title, 100), oneLine(preview, 100), "Hermes"),
-				Preview: oneLine(preview, 200), Project: "Hermes", UpdatedAt: int64(updated * 1000),
-			})
+			if windowed < hermesListPage {
+				break pages
+			}
 		}
 	}
 	h.listed, h.listedAt = sessions, time.Now()
 	return sessions, nil
+}
+
+// previews replaces the sessions' previews, which Hermes makes from their first message, with the last thing said
+// in each. It asks Hermes only about sessions active since it last asked.
+func (h *hermesChats) previews(sessions []pastSession) {
+	var wait sync.WaitGroup
+	for i := range sessions {
+		if sessions[i].Agent != "hermes" {
+			continue
+		}
+		h.saidMu.Lock()
+		said, known := h.said[sessions[i].ID]
+		h.saidMu.Unlock()
+		if known && said.asOf == sessions[i].UpdatedAt {
+			sessions[i].Preview = said.text
+			continue
+		}
+		wait.Add(1)
+		go func(session *pastSession) {
+			defer wait.Done()
+			messages, err := h.page(session.ID, 0, 10)
+			if err != nil {
+				// The first message is better than nothing while Hermes is busy.
+				logEvent(fmt.Sprintf("hermes preview failed id=%s error=%v", session.ID, err))
+				return
+			}
+			text, found := hermesLastSaid(messages)
+			if !found {
+				return
+			}
+			session.Preview = text
+			h.saidMu.Lock()
+			if h.said == nil {
+				h.said = map[string]hermesSaid{}
+			}
+			h.said[session.ID] = hermesSaid{asOf: session.UpdatedAt, text: text}
+			h.saidMu.Unlock()
+		}(&sessions[i])
+	}
+	wait.Wait()
+}
+
+// hermesLastSaid is the last message the user or Hermes wrote, newest first in messages, on one line.
+func hermesLastSaid(messages []hermesMessage) (string, bool) {
+	sort.Slice(messages, func(i, j int) bool { return messages[i].ID > messages[j].ID })
+	for _, message := range messages {
+		if message.Kind != nil && (*message.Kind == "hidden" || *message.Kind == "internal_notification" || *message.Kind == "failed_turn") {
+			continue
+		}
+		said := messageText(message.Content)
+		switch message.Role {
+		case "user":
+			said, files := splitUploads(said)
+			if said == "" && len(files) > 0 {
+				said = "File"
+				switch strings.ToLower(filepath.Ext(files[0].Name)) {
+				case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic":
+					said = "Image"
+				}
+			}
+			if said != "" {
+				return oneLine(said, 200), true
+			}
+		case "assistant":
+			if said = strings.TrimSpace(hermesMedia.ReplaceAllString(said, "")); said != "" {
+				return oneLine(said, 200), true
+			}
+		}
+	}
+	return "", false
+}
+
+// delete removes a session and its messages from Hermes. One that is working is stopped first.
+func (h *hermesChats) delete(id string) error {
+	h.mu.Lock()
+	run := h.turns[id]
+	running := run != nil && !run.ended
+	h.mu.Unlock()
+	if running {
+		return &requestError{http.StatusConflict, "Hermes is working in this chat. Stop it first."}
+	}
+	var ignored any
+	if err := h.call(http.MethodDelete, "/api/sessions/"+url.PathEscape(id), nil, &ignored); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	delete(h.turns, id)
+	h.mu.Unlock()
+	h.listMu.Lock()
+	h.listedAt = time.Time{}
+	h.listMu.Unlock()
+	h.saidMu.Lock()
+	delete(h.said, id)
+	h.saidMu.Unlock()
+	return nil
 }
 
 type hermesMessage struct {
