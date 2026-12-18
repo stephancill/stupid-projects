@@ -88,7 +88,7 @@ const liveOrder = int64(1) << 50
 
 var chatIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
-var chatModelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/@+\[\]-]{0,199}$`)
+var chatModelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/@+~\[\]-]{0,199}$`)
 
 const maxChatMessage = 100_000
 

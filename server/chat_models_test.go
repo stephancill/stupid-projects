@@ -128,3 +128,16 @@ func TestOpenCodeModels(t *testing.T) {
 		t.Error("a model without its provider was sent")
 	}
 }
+
+func TestChatModelPattern(t *testing.T) {
+	for _, id := range []string{"opus", "claude-opus-5-5[1m]", "openai/gpt-6", "openrouter/~openai/gpt-luna-latest", "openrouter/~z-ai/glm-flash-latest:tee"} {
+		if !chatModelPattern.MatchString(id) {
+			t.Error("refused", id)
+		}
+	}
+	for _, id := range []string{"", "--model", "~/model", "a b", "a\nb"} {
+		if chatModelPattern.MatchString(id) {
+			t.Error("accepted", id)
+		}
+	}
+}
