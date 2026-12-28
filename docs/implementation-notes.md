@@ -354,3 +354,11 @@
 - Resuming a terminal-only session passes `--remote-control <title>` only when the transcript has a title; it no longer falls back to the project name.
 - In the session list, a Claude Code session whose title equals its project name shows its generated title (or first prompt) instead, which fixes sessions started before this change. OpenCode sessions named that way keep the name: there is nothing else to show.
 - OpenCode's placeholder title (`New session - <ISO time>`, `Child session - …`) is listed as empty, so the session shows as its project until OpenCode titles it.
+
+## 2026-12-28 (context in Claude Code chats)
+
+- A Claude Code chat's state (`GET /api/chats/claude/events`) has `context: { used, window? }` in tokens, which stupid agent shows around the model menu (`server/claude_context.go`). It's missing before the session's first answer, for its agents' own chats, and for OpenCode and Hermes.
+- `used` comes from the last 1 MB of the transcript, so it also works for sessions running elsewhere: the last answer's `usage` (input, cache written and read, and output), or `compactMetadata.postTokens` when a summary came after it. It's read again only when the transcript has grown, and the last figure stands when the end has neither.
+- `window` is `maxTokens` from a `get_context_usage` control request, asked of a `claude --print --model <model>` started only for that. It's kept for an hour by model, as is a failure (older versions don't have the request). The state doesn't wait for it: watched sessions are told when it arrives. The model is the one chosen here, else the last answer's.
+- A transcript doesn't say when a terminal session uses a larger variant of its model (`[1m]`), so a window smaller than what's used is left out.
+- Checked 2026-12-28 with Claude Code 2.1.358 on Linux: a real session before and after `/compact`, and windows of 1M and 200K for different models, in about 0.6 seconds each.

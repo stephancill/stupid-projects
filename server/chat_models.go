@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -67,9 +66,23 @@ func (c *claudeChats) claudeModels() ([]claudeModel, error) {
 
 // listModels starts Claude Code only to ask it what it can use.
 func (c *claudeChats) listModels() ([]claudeModel, error) {
-	command, err := c.command([]string{"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"})
-	if err != nil {
+	var answer struct {
+		Models []claudeModel `json:"models"`
+	}
+	if err := c.askClaude(nil, map[string]any{"subtype": "initialize"}, &answer); err != nil {
 		return nil, err
+	}
+	if len(answer.Models) == 0 {
+		return nil, &requestError{http.StatusBadGateway, "Claude Code didn't list its models."}
+	}
+	return answer.Models, nil
+}
+
+// askClaude starts Claude Code, with the arguments added, only to have it answer a control request.
+func (c *claudeChats) askClaude(args []string, request map[string]any, answer any) error {
+	command, err := c.command(append([]string{"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"}, args...))
+	if err != nil {
+		return err
 	}
 	command.Dir = os.TempDir()
 	if command.Env == nil {
@@ -78,42 +91,44 @@ func (c *claudeChats) listModels() ([]claudeModel, error) {
 	hideWindow(command)
 	stdin, err := command.StdinPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	stdout, err := command.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	errorOutput := &tailBuffer{}
 	command.Stderr = errorOutput
 	if err := command.Start(); err != nil {
-		return nil, &requestError{http.StatusInternalServerError, "Claude Code couldn't be started: " + err.Error()}
+		return &requestError{http.StatusInternalServerError, "Claude Code couldn't be started: " + err.Error()}
 	}
 	defer func() {
 		_ = stdin.Close()
 		_ = command.Process.Kill()
 		_ = command.Wait()
 	}()
-	request, _ := json.Marshal(map[string]any{"type": "control_request", "request_id": "models", "request": map[string]any{"subtype": "initialize"}})
-	if _, err := stdin.Write(append(request, '\n')); err != nil {
-		return nil, err
+	const id = "ask"
+	data, _ := json.Marshal(map[string]any{"type": "control_request", "request_id": id, "request": request})
+	if _, err := stdin.Write(append(data, '\n')); err != nil {
+		return err
 	}
-	found := make(chan []claudeModel, 1)
+	type response struct {
+		Subtype   string          `json:"subtype"`
+		RequestID string          `json:"request_id"`
+		Error     string          `json:"error"`
+		Response  json.RawMessage `json:"response"`
+	}
+	found := make(chan *response, 1)
 	go func() {
 		reader := bufio.NewReaderSize(stdout, 1<<20)
 		for {
 			line, err := reader.ReadBytes('\n')
 			var message struct {
-				Type     string `json:"type"`
-				Response struct {
-					RequestID string `json:"request_id"`
-					Response  struct {
-						Models []claudeModel `json:"models"`
-					} `json:"response"`
-				} `json:"response"`
+				Type     string   `json:"type"`
+				Response response `json:"response"`
 			}
-			if json.Unmarshal(bytes.TrimSpace(line), &message) == nil && message.Type == "control_response" && message.Response.RequestID == "models" {
-				found <- message.Response.Response.Models
+			if json.Unmarshal(bytes.TrimSpace(line), &message) == nil && message.Type == "control_response" && message.Response.RequestID == id {
+				found <- &message.Response
 				return
 			}
 			if err != nil {
@@ -123,13 +138,16 @@ func (c *claudeChats) listModels() ([]claudeModel, error) {
 		}
 	}()
 	select {
-	case list := <-found:
-		if len(list) == 0 {
-			return nil, &requestError{http.StatusBadGateway, "Claude Code didn't list its models. " + oneLine(errorOutput.String(), 300)}
+	case response := <-found:
+		if response == nil {
+			return &requestError{http.StatusBadGateway, "Claude Code didn't answer. " + oneLine(errorOutput.String(), 300)}
 		}
-		return list, nil
+		if response.Subtype != "success" {
+			return &requestError{http.StatusBadGateway, "Claude Code couldn't answer. " + oneLine(response.Error, 300)}
+		}
+		return json.Unmarshal(response.Response, answer)
 	case <-time.After(30 * time.Second):
-		return nil, &requestError{http.StatusGatewayTimeout, "Claude Code took too long to list its models."}
+		return &requestError{http.StatusGatewayTimeout, "Claude Code took too long to answer."}
 	}
 }
 
@@ -155,18 +173,20 @@ func (c *claudeChats) models(id string) (chatModels, error) {
 
 // sessionModel is the model a session works with here, else the one it last answered with.
 func (c *claudeChats) sessionModel(id string) string {
+	return firstNonEmpty(c.runningModel(id), claudeLastUsage(c.transcript(id)).model)
+}
+
+// runningModel is the model chosen for a session that has a process here, or empty.
+func (c *claudeChats) runningModel(id string) string {
 	c.processMu.Lock()
 	process := c.processes[id]
 	c.processMu.Unlock()
-	if process != nil {
-		c.mu.Lock()
-		model := process.model
-		c.mu.Unlock()
-		if model != "" {
-			return model
-		}
+	if process == nil {
+		return ""
 	}
-	return claudeLastModel(c.transcript(id))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return process.model
 }
 
 // claudeModelValue is a model's name in the list rather than its full id, where the list has it.
@@ -182,37 +202,6 @@ func claudeModelValue(list []claudeModel, model string) string {
 		}
 	}
 	return model
-}
-
-// claudeLastModel is the model of a transcript's last answer, read from its end.
-func claudeLastModel(path string) string {
-	if path == "" {
-		return ""
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer file.Close()
-	const tail = 1 << 20
-	if info, err := file.Stat(); err == nil && info.Size() > tail {
-		_, _ = file.Seek(info.Size()-tail, io.SeekStart)
-	}
-	data, _ := io.ReadAll(file)
-	lines := bytes.Split(data, []byte("\n"))
-	for i := len(lines) - 1; i >= 0; i-- {
-		if !bytes.Contains(lines[i], []byte(`"model"`)) {
-			continue
-		}
-		var line claudeLine
-		if json.Unmarshal(lines[i], &line) != nil || line.Type != "assistant" || line.IsSidechain {
-			continue
-		}
-		if model := line.Message.Model; model != "" && model != "<synthetic>" {
-			return model
-		}
-	}
-	return ""
 }
 
 // MARK: OpenCode

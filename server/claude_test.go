@@ -34,6 +34,8 @@ func fakeClaude() {
 			}
 			_ = json.Unmarshal([]byte(line), &request)
 			say(`{"type":"control_response","response":{"subtype":"success","request_id":"` + request.ID + `","response":{"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Opus 5.5"},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5"},{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku 5.5"}]}}}`)
+		case strings.Contains(line, `"subtype":"get_context_usage"`):
+			say(`{"type":"control_response","response":{"subtype":"success","request_id":"ask","response":{"totalTokens":9,"maxTokens":200000}}}`)
 		case strings.Contains(line, `"subtype":"remote_control"`):
 			var request struct {
 				ID string `json:"request_id"`

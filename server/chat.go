@@ -73,6 +73,8 @@ type chatState struct {
 	Turn    string       `json:"turn"`
 	// Agents are those the session started.
 	Agents []chatAgent `json:"agents,omitempty"`
+	// Context is how full the model's context is, for agents that tell.
+	Context *chatContext `json:"context,omitempty"`
 }
 
 // chatRequest is something the agent may only do with permission.
@@ -357,6 +359,19 @@ func (h *chatHub) notify(id string) {
 		case channel <- struct{}{}:
 		default:
 		}
+	}
+}
+
+// notifyAll signals every session that is watched.
+func (h *chatHub) notifyAll() {
+	h.mu.Lock()
+	ids := []string{}
+	for id := range h.subscribers {
+		ids = append(ids, id)
+	}
+	h.mu.Unlock()
+	for _, id := range ids {
+		h.notify(id)
 	}
 }
 

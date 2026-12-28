@@ -38,6 +38,7 @@ type claudeChats struct {
 	images   map[string][]byte // of turns in progress, by file id
 
 	modelCache claudeModelCache
+	contexts   claudeContexts
 }
 
 type claudeAgent struct {
@@ -94,6 +95,7 @@ func newClaudeChats() *claudeChats {
 		processes: map[string]*claudeProcess{},
 		paths:     map[string]string{},
 		images:    map[string][]byte{},
+		contexts:  claudeContexts{usages: map[string]claudeSizedUsage{}, windows: map[string]claudeWindow{}},
 	}
 	c.close = closeClaudeAgent
 	return c
@@ -273,6 +275,7 @@ func (c *claudeChats) state(id string) chatState {
 		return state
 	}
 	state.Agents = c.subagents(id)
+	state.Context = c.context(id)
 	c.linkAgents(id, state.Entries)
 	if state.Status == "idle" {
 		// Changes whenever there is more to read.
@@ -316,7 +319,7 @@ func (c *claudeChats) send(message chatMessage) (string, chatEntry, error) {
 			args = append(args, "--resume", id)
 			// Resumed, it goes on with the model it last answered with.
 			if model == "" {
-				model = claudeLastModel(path)
+				model = claudeLastUsage(path).model
 			}
 		}
 		if model != "" {
@@ -436,6 +439,9 @@ func (c *claudeChats) delete(id string) error {
 	delete(c.turns, id)
 	c.mu.Unlock()
 	c.dropImages(id)
+	c.contexts.mu.Lock()
+	delete(c.contexts.usages, id)
+	c.contexts.mu.Unlock()
 	return nil
 }
 

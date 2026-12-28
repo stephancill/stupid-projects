@@ -59,7 +59,12 @@ type claudeLine struct {
 	Message struct {
 		Model   string          `json:"model"`
 		Content json.RawMessage `json:"content"`
+		Usage   claudeTokens    `json:"usage"`
 	} `json:"message"`
+	// Set where earlier messages were summarized.
+	Compacted struct {
+		PostTokens int64 `json:"postTokens"`
+	} `json:"compactMetadata"`
 	// A message sent while Claude worked, which it took in without a turn of its own, is an attachment.
 	Attachment struct {
 		Type   string          `json:"type"`
@@ -70,6 +75,16 @@ type claudeLine struct {
 		} `json:"origin"`
 	} `json:"attachment"`
 }
+
+// claudeTokens is what an answer took in and wrote.
+type claudeTokens struct {
+	Input        int64 `json:"input_tokens"`
+	CacheCreated int64 `json:"cache_creation_input_tokens"`
+	CacheRead    int64 `json:"cache_read_input_tokens"`
+	Output       int64 `json:"output_tokens"`
+}
+
+func (t claudeTokens) total() int64 { return t.Input + t.CacheCreated + t.CacheRead + t.Output }
 
 // asMessage turns a message sent while Claude worked into the user's.
 func (l *claudeLine) asMessage() {
