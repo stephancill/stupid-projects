@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -81,4 +82,25 @@ func (d *diskFiles) read(id string) ([]byte, error) {
 		return nil, errNoFile
 	}
 	return os.ReadFile(path)
+}
+
+// mediaPattern is how an agent sends a file with a reply: `MEDIA:<absolute path>`, which Hermes does on its own and
+// Claude Code and OpenCode are told to do in chats run here.
+var mediaPattern = regexp.MustCompile("[`\"']?MEDIA:\\s*((?:/|[A-Za-z]:[\\\\/])[^\\s`\"']+)[`\"']?")
+
+// mediaNote tells an agent how to send a file with a reply.
+const mediaNote = "To send the user a file with your reply, write MEDIA:<absolute path> on a line of its own. That line is taken out of your message and the file is attached to it."
+
+// mediaFiles takes the files a reply sends out of it. A path that isn't a file a client can have stays in the text.
+func mediaFiles(said string, files *diskFiles) (string, []chatFile) {
+	var found []chatFile
+	said = mediaPattern.ReplaceAllStringFunc(said, func(media string) string {
+		file, ok := files.add(mediaPattern.FindStringSubmatch(media)[1])
+		if !ok {
+			return media
+		}
+		found = append(found, file)
+		return ""
+	})
+	return strings.TrimSpace(said), found
 }

@@ -36,6 +36,7 @@ type claudeChats struct {
 
 	imagesMu sync.Mutex
 	images   map[string][]byte // of turns in progress, by file id
+	files    diskFiles         // that replies send
 
 	modelCache claudeModelCache
 	contexts   claudeContexts
@@ -226,7 +227,7 @@ func (c *claudeChats) messages(id, cursor string) ([]chatEntry, string, error) {
 		}
 		return nil, "", &requestError{http.StatusNotFound, "That chat no longer exists"}
 	}
-	entries, next, err := claudeTranscriptPage(path, cursor, end)
+	entries, next, err := claudeTranscriptPage(path, cursor, end, &c.files)
 	c.linkAgents(id, entries)
 	if cursor == "" && c.agentWorking(id) {
 		for e := range entries {
@@ -302,7 +303,8 @@ func (c *claudeChats) send(message chatMessage) (string, chatEntry, error) {
 	if process == nil {
 		folder := message.folder
 		args := []string{"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
-			"--include-partial-messages", "--permission-prompt-tool", "stdio", "--add-dir", uploadsFolder()}
+			"--include-partial-messages", "--permission-prompt-tool", "stdio", "--add-dir", uploadsFolder(),
+			"--append-system-prompt", mediaNote}
 		if id == "" {
 			id = newUUID()
 			args = append(args, "--session-id", id)
@@ -751,11 +753,14 @@ func (c *claudeChats) handle(process *claudeProcess, message claudeOutput) {
 			for _, block := range claudeBlocks(message.Message.Content) {
 				switch block.Type {
 				case "text":
+					text, files := mediaFiles(block.Text, &c.files)
 					if process.streaming {
-						turn.newest("agent").Text = block.Text
+						row := turn.newest("agent")
+						row.Text, row.Files = text, files
 						process.streaming = false
-					} else if strings.TrimSpace(block.Text) != "" {
-						turn.add("agent", block.Text)
+					} else if text != "" || len(files) > 0 {
+						turn.add("agent", text)
+						turn.newest("agent").Files = files
 					}
 				case "tool_use":
 					if turn.last("steps") == nil {
@@ -878,6 +883,9 @@ func (c *claudeChats) file(id string) ([]byte, error) {
 	c.imagesMu.Unlock()
 	if found {
 		return data, nil
+	}
+	if strings.HasPrefix(id, "disk-") {
+		return c.files.read(id)
 	}
 	match := claudeImagePattern.FindStringSubmatch(id)
 	if match == nil {

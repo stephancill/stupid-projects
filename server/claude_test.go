@@ -57,6 +57,12 @@ func fakeClaude() {
 			os.Exit(3)
 		case strings.Contains(line, "please fail"):
 			say(`{"type":"result","subtype":"success","is_error":true,"result":"no credit"}`)
+		case strings.Contains(line, "please attach "):
+			_, path, _ := strings.Cut(line, "please attach ")
+			path, _, _ = strings.Cut(path, `"`)
+			say(`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Here"}}}`)
+			say(`{"type":"assistant","message":{"content":[{"type":"text","text":"Here.\nMEDIA:` + path + `"}]}}`)
+			say(`{"type":"assistant","message":{"content":[{"type":"text","text":"MEDIA:` + path + `"}]}}`)
 		case strings.Contains(line, "please wait"):
 			say(`{"type":"assistant","message":{"content":[{"type":"text","text":"waiting"}]}}`)
 		case strings.Contains(line, `"type":"user"`):
@@ -266,7 +272,7 @@ func TestClaudeTranscript(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	entries, next, err := claudeTranscriptPage(path, "", -1)
+	entries, next, err := claudeTranscriptPage(path, "", -1, &diskFiles{})
 	if err != nil || next != "" {
 		t.Fatal(err, next)
 	}
@@ -297,7 +303,7 @@ func TestClaudeTranscript(t *testing.T) {
 	var all []chatEntry
 	cursor := ""
 	for pages := 0; ; pages++ {
-		page, next, err := claudeTranscriptPage(path, cursor, -1)
+		page, next, err := claudeTranscriptPage(path, cursor, -1, &diskFiles{})
 		if err != nil || pages > 20 {
 			t.Fatal(err, pages)
 		}
@@ -314,7 +320,34 @@ func TestClaudeTranscript(t *testing.T) {
 			t.Fatalf("row %d is %q", i, entry.Text)
 		}
 	}
-	if _, _, err := claudeTranscriptPage(path, "-3", -1); err == nil {
+	if _, _, err := claudeTranscriptPage(path, "-3", -1, &diskFiles{}); err == nil {
 		t.Error("a bad cursor was accepted")
+	}
+}
+
+func TestClaudeSendsFiles(t *testing.T) {
+	c, home := testClaude(t)
+	run := c.command
+	var args []string
+	c.command = func(given []string) (*exec.Cmd, error) {
+		args = given
+		return run(given)
+	}
+	report := filepath.Join(home, "r.pdf")
+	_ = os.WriteFile(report, []byte("pdf"), 0o600)
+	id, _, err := c.send(chatMessage{text: "please attach " + report, folder: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(args, "\n"), "--append-system-prompt\n"+mediaNote) {
+		t.Error("not told how to send files", args)
+	}
+	waitFor(t, "the replies", func() bool { return len(c.state(id).Entries) == 3 })
+	entries := c.state(id).Entries
+	if entries[1].Text != "Here." || len(entries[1].Files) != 1 || entries[2].Text != "" || len(entries[2].Files) != 1 {
+		t.Fatalf("%+v", entries)
+	}
+	if data, err := c.file(entries[1].Files[0].ID); err != nil || string(data) != "pdf" {
+		t.Error(string(data), err)
 	}
 }

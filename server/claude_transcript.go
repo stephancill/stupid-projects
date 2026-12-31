@@ -101,8 +101,8 @@ const (
 )
 
 // claudeTranscriptPage is the rows before the cursor (or before end, where it isn't negative), and the cursor of the
-// page before them.
-func claudeTranscriptPage(path, cursor string, end int64) ([]chatEntry, string, error) {
+// page before them. Files the agent sends are added to files.
+func claudeTranscriptPage(path, cursor string, end int64, files *diskFiles) ([]chatEntry, string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, "", err
@@ -145,7 +145,7 @@ func claudeTranscriptPage(path, cursor string, end int64) ([]chatEntry, string, 
 				continue
 			}
 		}
-		entries := claudeEntries(session, data[first:], start+int64(first))
+		entries := claudeEntries(session, data[first:], start+int64(first), files)
 		if start == 0 {
 			return entries, "", nil
 		}
@@ -162,8 +162,8 @@ var claudeTags = regexp.MustCompile(`^<(command-|local-command|task-notification
 var claudeAdded = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>|</?pasted_content[^>]*>|\[Image: source: [^\]\n]*\]|\[Image #\d+\]`)
 
 // claudeEntries turns transcript lines into rows. Offset is where the data is in the file, which is a session's, or
-// one of its agents', by chat id.
-func claudeEntries(session string, data []byte, offset int64) []chatEntry {
+// one of its agents', by chat id. Files the agent sends with what it says (mediaFiles) are added to files.
+func claudeEntries(session string, data []byte, offset int64, files *diskFiles) []chatEntry {
 	_, _, isAgent := splitClaudeAgent(session)
 	type result struct {
 		text   string
@@ -224,11 +224,11 @@ func claudeEntries(session string, data []byte, offset int64) []chatEntry {
 					}
 				}
 			case entry.Type == "assistant" && block.Type == "text" && strings.TrimSpace(block.Text) != "":
-				kind := "agent"
 				if entry.IsAPIError {
-					kind = "notice"
+					add("notice", strings.TrimSpace(block.Text))
+				} else if text, sent := mediaFiles(block.Text, files); text != "" || len(sent) > 0 {
+					add("agent", text).Files = sent
 				}
-				add(kind, strings.TrimSpace(block.Text))
 			case entry.Type == "assistant" && block.Type == "tool_use" && block.Name == "SubagentHandback":
 				// An agent's last word is a call.
 				var report struct {

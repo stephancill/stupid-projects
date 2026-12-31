@@ -79,6 +79,7 @@ func TestOpenCodeChat(t *testing.T) {
 
 	answers["POST /api/session"] = `{"data":{"id":"ses_2"}}`
 	answers["POST /api/session/ses_2/prompt"] = `{"data":{"id":"msg_9"}}`
+	answers["PUT /api/experimental/session/ses_2/instructions/entries/sending-files"] = `{}`
 	id, entry, err := c.send(chatMessage{text: "hello", folder: "/p"})
 	if err != nil || id != "ses_2" || entry.ID != "msg_9-0" || c.state(id).Status != "running" {
 		t.Error(id, entry, err)

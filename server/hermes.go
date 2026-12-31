@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,7 +288,7 @@ func hermesLastSaid(messages []hermesMessage) (string, bool) {
 				return oneLine(said, 200), true
 			}
 		case "assistant":
-			if said = strings.TrimSpace(hermesMedia.ReplaceAllString(said, "")); said != "" {
+			if said = strings.TrimSpace(mediaPattern.ReplaceAllString(said, "")); said != "" {
 				return oneLine(said, 200), true
 			}
 		}
@@ -409,7 +408,7 @@ func (h *hermesChats) entries(messages []hermesMessage) []chatEntry {
 			if said != "" && kind == "failed_turn" {
 				entry(0, "notice", said, nil)
 			} else if said != "" {
-				said, files := h.deliverables(said)
+				said, files := mediaFiles(said, &h.files)
 				if said != "" {
 					entry(0, "agent", said, nil)
 				}
@@ -448,23 +447,6 @@ func (h *hermesChats) images(calls json.RawMessage) []chatFile {
 		}
 	}
 	return files
-}
-
-// hermesMedia is how Hermes sends a file with a reply.
-var hermesMedia = regexp.MustCompile("[`\"']?MEDIA:\\s*(/[^\\s`\"']+)[`\"']?")
-
-// deliverables takes the files out of a reply.
-func (h *hermesChats) deliverables(said string) (string, []chatFile) {
-	var files []chatFile
-	said = hermesMedia.ReplaceAllStringFunc(said, func(media string) string {
-		file, found := h.files.add(hermesMedia.FindStringSubmatch(media)[1])
-		if !found {
-			return media
-		}
-		files = append(files, file)
-		return ""
-	})
-	return strings.TrimSpace(said), files
 }
 
 func (h *hermesChats) file(id string) ([]byte, error) { return h.files.read(id) }

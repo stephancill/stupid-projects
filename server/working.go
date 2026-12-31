@@ -102,5 +102,5 @@ func claudeDoing(path string) string {
 	if err != nil {
 		return ""
 	}
-	return doing(claudeEntries(strings.TrimSuffix(filepath.Base(path), ".jsonl"), data, start))
+	return doing(claudeEntries(strings.TrimSuffix(filepath.Base(path), ".jsonl"), data, start, &diskFiles{}))
 }

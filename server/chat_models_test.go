@@ -72,16 +72,19 @@ func TestClaudeModels(t *testing.T) {
 func TestOpenCodeModels(t *testing.T) {
 	c := newOpenCodeChats()
 	answers := map[string]string{
-		"GET /api/provider":              `{"data":[{"id":"openai","name":"OpenAI"}]}`,
-		"GET /api/model":                 `{"data":[{"id":"gpt-6","providerID":"openai","name":"GPT-6","enabled":true,"status":"active"},{"id":"old","providerID":"openai","name":"Old","enabled":true,"status":"deprecated"},{"id":"x/y","providerID":"openrouter","name":"Y","enabled":true,"status":"beta"},{"id":"off","providerID":"openai","name":"Off","enabled":false}]}`,
-		"GET /api/model/default":         `{"data":{"id":"gpt-6","providerID":"openai"}}`,
-		"GET /api/session/ses_1":         `{"data":{"id":"ses_1","model":{"id":"x/y","providerID":"openrouter"}}}`,
-		"GET /api/session/ses_2":         `{"data":{"id":"ses_2"}}`,
-		"POST /api/session/ses_2/model":  ``,
-		"POST /api/session/ses_1/prompt": `{"data":{"id":"msg_1"}}`,
-		"POST /api/session/ses_2/prompt": `{"data":{"id":"msg_2"}}`,
-		"POST /api/session":              `{"data":{"id":"ses_3"}}`,
-		"POST /api/session/ses_3/prompt": `{"data":{"id":"msg_3"}}`,
+		"GET /api/provider":             `{"data":[{"id":"openai","name":"OpenAI"}]}`,
+		"GET /api/model":                `{"data":[{"id":"gpt-6","providerID":"openai","name":"GPT-6","enabled":true,"status":"active"},{"id":"old","providerID":"openai","name":"Old","enabled":true,"status":"deprecated"},{"id":"x/y","providerID":"openrouter","name":"Y","enabled":true,"status":"beta"},{"id":"off","providerID":"openai","name":"Off","enabled":false}]}`,
+		"GET /api/model/default":        `{"data":{"id":"gpt-6","providerID":"openai"}}`,
+		"GET /api/session/ses_1":        `{"data":{"id":"ses_1","model":{"id":"x/y","providerID":"openrouter"}}}`,
+		"GET /api/session/ses_2":        `{"data":{"id":"ses_2"}}`,
+		"POST /api/session/ses_2/model": ``,
+		"PUT /api/experimental/session/ses_1/instructions/entries/sending-files": "",
+		"POST /api/session/ses_1/prompt":                                         `{"data":{"id":"msg_1"}}`,
+		"PUT /api/experimental/session/ses_2/instructions/entries/sending-files": "",
+		"POST /api/session/ses_2/prompt":                                         `{"data":{"id":"msg_2"}}`,
+		"POST /api/session":                                                      `{"data":{"id":"ses_3"}}`,
+		"PUT /api/experimental/session/ses_3/instructions/entries/sending-files": "",
+		"POST /api/session/ses_3/prompt":                                         `{"data":{"id":"msg_3"}}`,
 	}
 	var calls []string
 	c.call = func(method, path string, body, value any) error {

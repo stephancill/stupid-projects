@@ -258,7 +258,8 @@ func parseTranscript(path string) transcriptDetails {
 					reply = ""
 				}
 			case "assistant":
-				if said := messageText(entry.Message.Content); said != "" {
+				// Without the files it sends.
+				if said := strings.TrimSpace(mediaPattern.ReplaceAllString(messageText(entry.Message.Content), "")); said != "" {
 					reply = said
 					if firstReply == "" && first != "" {
 						firstReply = said

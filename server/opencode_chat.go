@@ -29,6 +29,7 @@ type openCodeChats struct {
 	wakes  map[string]map[chan struct{}]bool
 	sent   map[string][]chatEntry // messages the service hasn't listed yet
 	denied map[string]bool        // requests answered, until the service forgets them
+	files  diskFiles              // that replies send
 }
 
 func newOpenCodeChats() *openCodeChats {
@@ -166,7 +167,7 @@ func (c *openCodeChats) messages(id, cursor string) ([]chatEntry, string, error)
 	}
 	if cursor != "" {
 		messages, next, err := c.page(path, cursor)
-		return openCodeEntries(id, messages), next, err
+		return openCodeEntries(id, messages, &c.files), next, err
 	}
 	messages, next, start, err := c.look(id)
 	if err != nil {
@@ -175,10 +176,12 @@ func (c *openCodeChats) messages(id, cursor string) ([]chatEntry, string, error)
 	if start >= 0 {
 		messages = messages[:start]
 	}
-	return openCodeEntries(id, messages), next, nil
+	return openCodeEntries(id, messages, &c.files), next, nil
 }
 
-func openCodeEntries(id string, messages []openCodeMessage) []chatEntry {
+// openCodeEntries turns a session's messages into rows. Files the agent sends with what it says (mediaFiles) are added
+// to files.
+func openCodeEntries(id string, messages []openCodeMessage, files *diskFiles) []chatEntry {
 	entries := []chatEntry{}
 	for _, message := range messages {
 		part := int64(0)
@@ -211,8 +214,9 @@ func openCodeEntries(id string, messages []openCodeMessage) []chatEntry {
 			for i, content := range message.Content {
 				switch content.Type {
 				case "text":
-					if text := strings.TrimSpace(content.Text); text != "" {
+					if text, sent := mediaFiles(content.Text, files); text != "" || len(sent) > 0 {
 						add("agent", text)
+						entries[len(entries)-1].Files = sent
 					}
 				case "tool":
 					state := content.State
@@ -276,6 +280,9 @@ func openCodeChatFile(id, message, kind string, i, j int, file openCodeFile) cha
 }
 
 func (c *openCodeChats) file(id string) ([]byte, error) {
+	if strings.HasPrefix(id, "disk-") {
+		return c.files.read(id)
+	}
 	place, _, _ := strings.Cut(id, "/")
 	parts := strings.Split(place, "-")
 	if len(parts) != 6 || parts[0] != "oc" || !chatIDPattern.MatchString(parts[2]) {
@@ -410,6 +417,11 @@ func (c *openCodeChats) send(message chatMessage) (string, chatEntry, error) {
 	path, err := openCodeSessionPath(id)
 	if err != nil {
 		return id, chatEntry{}, err
+	}
+	// Unchanged, it isn't sent to the model again.
+	var ignored any
+	if err := c.call(http.MethodPut, "/api/experimental/session/"+id+"/instructions/entries/sending-files", map[string]any{"value": mediaNote}, &ignored); err != nil {
+		return id, chatEntry{}, c.fail(err)
 	}
 	body := map[string]any{"text": strings.TrimSpace(said)}
 	if len(files) > 0 {
@@ -675,7 +687,7 @@ func (c *openCodeChats) refresh(id string) bool {
 	if start >= 0 || len(waiting) > 0 {
 		state.Status, state.Turn = "running", "running"
 		if start >= 0 {
-			state.Entries = openCodeEntries(id, messages[start:])
+			state.Entries = openCodeEntries(id, messages[start:], &c.files)
 		}
 		state.Entries = append(state.Entries, waiting...)
 		if path, err := openCodeSessionPath(id); err == nil {
