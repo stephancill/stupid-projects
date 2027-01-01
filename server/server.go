@@ -67,6 +67,7 @@ func newServer(password string) *server {
 	mac.Write([]byte("stupid-projects-session"))
 	hermes := newHermesChats(hermesEndpoint)
 	claude := newClaudeChats()
+	claude.resumeWaiting()
 	return &server{
 		hermes:       hermes,
 		claude:       claude,

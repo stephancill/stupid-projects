@@ -32,6 +32,20 @@ type chatDeleter interface {
 	delete(id string) error
 }
 
+// chatRewinder is an adapter whose sessions can be edited or forked at one of the user's messages. Edit drops the
+// message and everything after it, stopping a turn in progress, and sends the new one in its place. Fork copies the
+// session up to the message into a new one, which is sent the new message; the original isn't touched.
+type chatRewinder interface {
+	edit(at string, message chatMessage) (string, chatEntry, error)
+	fork(at string, message chatMessage) (string, chatEntry, error)
+}
+
+// chatMover is an adapter whose sessions can be open in other programs on this computer, which move takes them from,
+// stopping what they do there.
+type chatMover interface {
+	move(id string) error
+}
+
 // chatMessage is a message to send.
 type chatMessage struct {
 	id, text string // an empty id is a new session
@@ -75,6 +89,12 @@ type chatState struct {
 	Agents []chatAgent `json:"agents,omitempty"`
 	// Context is how full the model's context is, for agents that tell.
 	Context *chatContext `json:"context,omitempty"`
+	// Elsewhere is set while another program on this computer has the session open, for agents that tell.
+	Elsewhere *chatElsewhere `json:"elsewhere,omitempty"`
+}
+
+type chatElsewhere struct {
+	Busy bool `json:"busy"`
 }
 
 // chatRequest is something the agent may only do with permission.
@@ -123,6 +143,8 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 		Name     string `json:"name"`
 		TakeOver bool   `json:"takeOver"`
 		Model    string `json:"model"`
+		// For edit and fork: the row of the user's message.
+		Message string `json:"message"`
 	}
 	id := query.Get("id")
 	if r.Method == http.MethodPost {
@@ -149,7 +171,16 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 			answer["next"] = next
 		}
 		writeJSON(w, http.StatusOK, answer)
-	case "POST messages":
+	case "POST messages", "POST edit", "POST fork":
+		rewinder, rewinds := adapter.(chatRewinder)
+		if action != "messages" && !rewinds {
+			text(w, http.StatusNotImplemented, "This agent's chats can't be edited or forked from here")
+			return
+		}
+		if action != "messages" && !chatIDPattern.MatchString(request.Message) {
+			text(w, http.StatusBadRequest, "Invalid message")
+			return
+		}
 		message := strings.TrimSpace(request.Text)
 		if (message == "" && len(request.Files) == 0) || len(message) > maxChatMessage || len(request.Files) > maxChatFiles {
 			text(w, http.StatusBadRequest, "Expected text or files")
@@ -158,6 +189,10 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 		var files []chatFile
 		for _, id := range request.Files {
 			path, found := uploadPath(id)
+			if !found && action != "messages" {
+				text(w, http.StatusBadRequest, "This message's files can't be sent again from here.")
+				return
+			}
 			if !found {
 				text(w, http.StatusBadRequest, "A file is missing. Send it again.")
 				return
@@ -178,8 +213,22 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 				return
 			}
 		}
-		started, entry, err := adapter.send(sending)
-		logEvent(fmt.Sprintf("chat send agent=%s id=%s error=%v", agent, started, err))
+		var started string
+		var entry chatEntry
+		var err error
+		switch action {
+		case "edit":
+			started, entry, err = rewinder.edit(request.Message, sending)
+		case "fork":
+			started, entry, err = rewinder.fork(request.Message, sending)
+		default:
+			started, entry, err = adapter.send(sending)
+		}
+		verb := action
+		if verb == "messages" {
+			verb = "send"
+		}
+		logEvent(fmt.Sprintf("chat %s agent=%s id=%s error=%v", verb, agent, started, err))
 		if err != nil {
 			chatFailure(w, err)
 			return
@@ -205,6 +254,17 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request, body []byte) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{})
 		go s.refresh()
+	case "POST move":
+		mover, moves := adapter.(chatMover)
+		if !moves {
+			text(w, http.StatusNotImplemented, "This agent's chats can't be moved")
+			return
+		}
+		if err := mover.move(id); err != nil {
+			chatFailure(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{})
 	case "POST answer":
 		if err := adapter.answer(id, request.Request, request.Choice); err != nil {
 			chatFailure(w, err)

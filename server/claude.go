@@ -41,6 +41,9 @@ type claudeChats struct {
 	modelCache claudeModelCache
 	contexts   claudeContexts
 	makeTitle  func(chat string) (string, error)
+
+	waiting     claudeWaitingList
+	agentsCache claudeAgentsCache
 }
 
 type claudeAgent struct {
@@ -67,6 +70,10 @@ type claudeProcess struct {
 	requests  []*claudeRequest
 
 	remoteRequest string // the request that turns on Remote Control
+
+	done chan struct{} // closed once it has exited
+	kill func()
+	pid  int // Claude Code's, as `claude agents` lists it: the shell that starts it becomes it
 }
 
 // claudeRequest is a tool Claude Code asks to use, or questions it asks.
@@ -90,15 +97,17 @@ type claudeQuestion struct {
 
 func newClaudeChats() *claudeChats {
 	c := &claudeChats{
-		chatHub:   newChatHub(),
-		command:   claudeCommand,
-		agents:    listClaudeAgents,
-		idleAfter: 10 * time.Minute,
-		processes: map[string]*claudeProcess{},
-		paths:     map[string]string{},
-		images:    map[string][]byte{},
-		contexts:  claudeContexts{usages: map[string]claudeSizedUsage{}, windows: map[string]claudeWindow{}},
-		makeTitle: makeClaudeTitle,
+		chatHub:     newChatHub(),
+		command:     claudeCommand,
+		agents:      listClaudeAgents,
+		idleAfter:   10 * time.Minute,
+		processes:   map[string]*claudeProcess{},
+		paths:       map[string]string{},
+		images:      map[string][]byte{},
+		contexts:    claudeContexts{usages: map[string]claudeSizedUsage{}, windows: map[string]claudeWindow{}},
+		makeTitle:   makeClaudeTitle,
+		waiting:     claudeWaitingList{watching: map[string]bool{}, every: 2 * time.Second, quit: make(chan struct{})},
+		agentsCache: claudeAgentsCache{keep: 2 * time.Second},
 	}
 	c.close = closeClaudeAgent
 	return c
@@ -249,14 +258,15 @@ func (c *claudeChats) subscribe(id string) (<-chan struct{}, func()) {
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
-		size, working := c.transcriptSize(id), c.workingAgents(id)
+		size, working, elsewhere := c.transcriptSize(id), c.workingAgents(id), fmt.Sprint(c.elsewhere(id))
 		for {
 			select {
 			case <-done:
 				return
 			case <-ticker.C:
-				if nowSize, nowWorking := c.transcriptSize(id), c.workingAgents(id); nowSize != size || nowWorking != working {
-					size, working = nowSize, nowWorking
+				nowSize, nowWorking, nowElsewhere := c.transcriptSize(id), c.workingAgents(id), fmt.Sprint(c.elsewhere(id))
+				if nowSize != size || nowWorking != working || nowElsewhere != elsewhere {
+					size, working, elsewhere = nowSize, nowWorking, nowElsewhere
 					c.notify(id)
 				}
 			}
@@ -280,9 +290,12 @@ func (c *claudeChats) state(id string) chatState {
 	state.Agents = c.subagents(id)
 	state.Context = c.context(id)
 	c.linkAgents(id, state.Entries)
+	state.Elsewhere = c.elsewhere(id)
+	waiting := c.waitingEntries(id)
+	state.Entries = append(state.Entries, waiting...)
 	if state.Status == "idle" {
 		// Changes whenever there is more to read.
-		state.Turn = fmt.Sprintf("read-%d", c.transcriptSize(id))
+		state.Turn = fmt.Sprintf("read-%d-%d", c.transcriptSize(id), len(waiting))
 	}
 	return state
 }
@@ -290,12 +303,20 @@ func (c *claudeChats) state(id string) chatState {
 func (c *claudeChats) send(message chatMessage) (string, chatEntry, error) {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
+	return c.sendLocked(message)
+}
+
+// sendLocked is send, with sendMu held.
+func (c *claudeChats) sendLocked(message chatMessage) (string, chatEntry, error) {
 	id := message.id
 	if _, _, isAgent := splitClaudeAgent(id); isAgent {
 		return id, chatEntry{}, &requestError{http.StatusConflict, "Only Claude can message its agents."}
 	}
 	content := claudeContent(message)
 	model := message.model
+	if err := c.dropStale(id); err != nil {
+		return id, chatEntry{}, err
+	}
 
 	c.processMu.Lock()
 	process := c.processes[id]
@@ -316,6 +337,14 @@ func (c *claudeChats) send(message chatMessage) (string, chatEntry, error) {
 			folder = claudeFolderOf(path)
 			if info, err := os.Stat(folder); folder == "" || err != nil || !info.IsDir() {
 				return id, chatEntry{}, &requestError{http.StatusConflict, "The folder this chat works in no longer exists."}
+			}
+			// Claude Code here can't take the message while it works on the chat elsewhere.
+			if !message.takeOver {
+				if wait, err := c.shouldWait(id); err != nil {
+					return id, chatEntry{}, err
+				} else if wait {
+					return c.wait(message)
+				}
 			}
 			if err := c.moveHere(id, message.takeOver); err != nil {
 				return id, chatEntry{}, err
@@ -369,9 +398,15 @@ func (c *claudeChats) moveHere(id string, takeOver bool) error {
 		if err != nil {
 			return err
 		}
+		c.processMu.Lock()
+		own := 0
+		if process := c.processes[id]; process != nil {
+			own = process.pid
+		}
+		c.processMu.Unlock()
 		var open *claudeAgent
 		for i := range agents {
-			if agents[i].SessionID == id && agents[i].PID != 0 {
+			if agents[i].SessionID == id && agents[i].PID != 0 && agents[i].PID != own {
 				open = &agents[i]
 			}
 		}
@@ -443,6 +478,7 @@ func (c *claudeChats) delete(id string) error {
 	delete(c.turns, id)
 	c.mu.Unlock()
 	c.dropImages(id)
+	c.dropWaiting(id)
 	c.contexts.mu.Lock()
 	delete(c.contexts.usages, id)
 	c.contexts.mu.Unlock()
@@ -517,7 +553,7 @@ func (c *claudeChats) start(id string, args []string, folder string) (*claudePro
 	if err != nil {
 		return nil, err
 	}
-	process := &claudeProcess{id: id, stdin: stdin, errors: &tailBuffer{}}
+	process := &claudeProcess{id: id, stdin: stdin, errors: &tailBuffer{}, done: make(chan struct{})}
 	command.Stderr = process.errors
 	if err := command.Start(); err != nil {
 		return nil, &requestError{http.StatusInternalServerError, "Claude Code couldn't be started: " + err.Error()}
@@ -533,10 +569,13 @@ func (c *claudeChats) start(id string, args []string, folder string) (*claudePro
 	c.processMu.Unlock()
 	_ = process.write(map[string]any{"type": "control_request", "request_id": newUUID(), "request": map[string]any{"subtype": "initialize"}})
 	c.connectRemote(process, folder)
+	process.kill = func() { _ = command.Process.Kill() }
+	process.pid = command.Process.Pid
 	go func() {
 		c.read(process, stdout)
 		err := command.Wait()
 		c.ended(process, err)
+		close(process.done)
 	}()
 	return process, nil
 }
@@ -1072,6 +1111,11 @@ func (c *claudeChats) stop(id string) error {
 	process := c.processes[id]
 	c.processMu.Unlock()
 	if process == nil {
+		// Stopping takes back the messages waiting for Claude elsewhere.
+		if c.dropWaiting(id) {
+			c.notify(id)
+			return nil
+		}
 		return &requestError{http.StatusConflict, "Claude isn't working on anything here"}
 	}
 	c.mu.Lock()

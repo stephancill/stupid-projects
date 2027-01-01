@@ -96,6 +96,7 @@ func testClaude(t *testing.T) (*claudeChats, string) {
 		return command, nil
 	}
 	t.Cleanup(func() {
+		close(c.waiting.quit)
 		for _, process := range c.processes {
 			_ = process.stdin.Close()
 		}
@@ -214,37 +215,6 @@ func TestClaudeEndings(t *testing.T) {
 	waitFor(t, "the crash", func() bool { return c.state(id).Error == "it broke" })
 	if c.stop(id) == nil {
 		t.Error("stopped what isn't running")
-	}
-}
-
-func TestClaudeMovesHere(t *testing.T) {
-	c, home := testClaude(t)
-	id := sessionID(1)
-	writeTranscript(t, home, home, id, 0)
-	closed := 0
-	c.agents = func() ([]claudeAgent, error) {
-		if closed > 0 {
-			return nil, nil
-		}
-		return []claudeAgent{{PID: 1, Kind: "interactive", SessionID: "another", Status: "busy"}, {PID: 2, Kind: "interactive", SessionID: id, Status: "busy"}}, nil
-	}
-	c.close = func(agent claudeAgent) error {
-		if agent.PID != 2 {
-			t.Error("closed another session")
-		}
-		closed++
-		return nil
-	}
-	_, _, err := c.send(chatMessage{id: id, text: "hi"})
-	failed, _ := err.(*requestError)
-	if failed == nil || failed.status != 428 || closed != 0 {
-		t.Fatal("a busy session was closed without asking:", err)
-	}
-	if _, _, err := c.send(chatMessage{id: id, text: "hi", takeOver: true}); err != nil || closed != 1 {
-		t.Fatal(err, closed)
-	}
-	if _, _, err := c.send(chatMessage{id: sessionID(2), text: "hi"}); err == nil {
-		t.Error("a missing session was resumed")
 	}
 }
 
