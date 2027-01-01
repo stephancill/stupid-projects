@@ -401,3 +401,9 @@
 - Like Claude Code and OpenCode, a new chat works in a folder (`path`, `name` or the scratch folder) and can choose a model: ids are `<account>/<model>` (such as `openRouter/openai/gpt-5-mini`), grouped by account. Files are sent to the host by their upload path. Chats can be deleted (409 while one works), not edited, forked or moved. Host errors are 400, except "No such chat" (404) and a working chat's delete (409).
 - The web app doesn't offer it: its chats have no page of their own, only the iPhone app's chat screen.
 - Checked 2027-01-01 on the Mac with the real host: a new chat in a folder ran `pwd` with its shell and answered, showed in `working` while it ran and in the session list with its folder, listed 1,292 models with its own as current, and was deleted. The server itself wasn't restarted for it; `TestStupidAgentChats` covers the adapter against a fake host.
+
+## 2027-01-01 (the first stream waits for a current `working`)
+
+- The first stream to open no longer gets the last state without `working`. It gets nothing until the refresh it starts sends a current state. A client took a state without `working` as nothing at work: stupid agent's chat list dropped every working ring and re-sorted its chats until the refresh's state came, seconds later. Streams that open while another is open still get the last state at once, since it is current.
+- A refresh looks up the background sessions' Remote Control URLs (`claude logs`, then the transcript) at the same time rather than one after another. With five background sessions and no cached lookups, as after 30 seconds without a stream, a refresh took about 7.5 s on the Mac and now takes about 2 s.
+- `TestFirstStreamWaitsForAFreshState` covers the first stream.

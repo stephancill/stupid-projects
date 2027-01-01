@@ -631,8 +631,9 @@ func (s *server) eventStream(w http.ResponseWriter, r *http.Request) {
 	channel := make(chan []byte, 16)
 	s.mu.Lock()
 	if len(s.streams) == 0 {
-		// The last state may be old, and what was being worked on then says nothing about now.
-		s.lastState = withoutWorking(s.lastState)
+		// The last state may be old, and what was being worked on then says nothing about now. The refresh below
+		// sends a new one; a state without `working` would tell clients nothing is at work until then.
+		s.lastState = nil
 	}
 	s.streams[channel] = true
 	if s.lastState != nil {
@@ -656,16 +657,6 @@ func (s *server) eventStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
-}
-
-func withoutWorking(state []byte) []byte {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(state, &fields) != nil {
-		return nil
-	}
-	delete(fields, "working")
-	resting, _ := json.Marshal(fields)
-	return resting
 }
 
 func sseData(state []byte) []byte { return append(append([]byte("data: "), state...), "\n\n"...) }
@@ -749,6 +740,9 @@ func (s *server) loadState() []byte {
 		state["error"] = result.failure("claude agents --json")
 		sessions = nil
 	} else {
+		// Each lookup may run `claude logs`, so they run together: one after another they held up the state by
+		// seconds with a few background sessions.
+		var lookups sync.WaitGroup
 		for _, session := range sessions {
 			id, _ := session["id"].(string)
 			if session["kind"] == "background" && id != "" {
@@ -757,13 +751,17 @@ func (s *server) loadState() []byte {
 					startedAt, _ = number.Float64()
 				}
 				sessionID, _ := session["sessionId"].(string)
-				if remote := s.remoteURL(id, sessionID, startedAt); remote != "" {
-					session["remoteURL"] = remote
-				} else {
-					session["remoteURL"] = nil
-				}
+				session["remoteURL"] = nil
+				lookups.Add(1)
+				go func() {
+					defer lookups.Done()
+					if remote := s.remoteURL(id, sessionID, startedAt); remote != "" {
+						session["remoteURL"] = remote
+					}
+				}()
 			}
 		}
+		lookups.Wait()
 	}
 	// OpenCode sessions follow Claude's, and count for keeping awake only while running.
 	activeCount := len(sessions) + s.claude.running()
