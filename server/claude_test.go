@@ -12,10 +12,14 @@ import (
 	"testing"
 )
 
-// TestMain also serves as `claude --print` for the tests that run it.
+// TestMain also serves as `claude --print` and `stupid-agent-host` for the tests that run them.
 func TestMain(m *testing.M) {
 	if os.Getenv("FAKE_CLAUDE") == "1" {
 		fakeClaude()
+		return
+	}
+	if os.Getenv("FAKE_STUPID_AGENT") == "1" {
+		fakeStupidAgent()
 		return
 	}
 	os.Exit(m.Run())

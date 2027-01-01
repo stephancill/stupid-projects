@@ -49,7 +49,7 @@ func (s pastSession) before(updatedAt int64, id string) bool {
 
 // history is a page of sessions, newest first, of one project or of all with an empty path. The next cursor is
 // empty on the last page.
-func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession, string, error) {
+func history(path, cursor string, limit int, hermes *hermesChats, stupid *stupidAgentChats) ([]pastSession, string, error) {
 	var afterTime int64
 	afterID := ""
 	if cursor != "" {
@@ -88,6 +88,13 @@ func history(path, cursor string, limit int, hermes *hermesChats) ([]pastSession
 		chats, err := hermes.history()
 		if err != nil {
 			logEvent("hermes history failed error=" + err.Error())
+		}
+		all = append(all, chats...)
+	}
+	if stupid != nil {
+		chats, err := stupid.history()
+		if err != nil {
+			logEvent("stupid agent history failed error=" + err.Error())
 		}
 		all = append(all, chats...)
 	}
@@ -328,7 +335,7 @@ func (s *server) listHistory(w http.ResponseWriter, query url.Values) {
 		}
 		limit = parsed
 	}
-	sessions, next, err := history(query.Get("path"), query.Get("cursor"), limit, s.hermes)
+	sessions, next, err := history(query.Get("path"), query.Get("cursor"), limit, s.hermes, s.stupid)
 	if err != nil {
 		text(w, http.StatusBadRequest, err.Error())
 		return

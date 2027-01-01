@@ -53,14 +53,14 @@ func TestHermesHistoryPagesSourcesAndLastSaid(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	h := newHermesChats(func() (string, string) { return server.URL, "key" })
 
-	page, _, err := history("", "", 5, h)
+	page, _, err := history("", "", 5, h, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if page[0].ID != "d" || page[0].Title != "hi" || page[0].Preview != "the answer" {
 		t.Errorf("first row %+v", page[0])
 	}
-	all, _, _ := history("", "", maxHistoryPage*3, h)
+	all, _, _ := history("", "", maxHistoryPage*3, h, nil)
 	ids := map[string]int{}
 	for _, s := range all {
 		ids[s.ID]++

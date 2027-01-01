@@ -54,6 +54,9 @@ func (s *server) working(sessions []map[string]any) []workingSession {
 			add(session)
 		}
 	}
+	for _, session := range s.stupid.working() {
+		add(session)
+	}
 	return found
 }
 

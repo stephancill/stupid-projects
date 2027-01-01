@@ -43,6 +43,7 @@ type server struct {
 	passkeys     *passkeyStore
 	hermes       *hermesChats
 	claude       *claudeChats
+	stupid       *stupidAgentChats
 	chats        map[string]chatAdapter // by agent
 
 	mu           sync.Mutex
@@ -68,16 +69,21 @@ func newServer(password string) *server {
 	hermes := newHermesChats(hermesEndpoint)
 	claude := newClaudeChats()
 	claude.resumeWaiting()
-	return &server{
+	stupid := newStupidAgentChats()
+	s := &server{
 		hermes:       hermes,
 		claude:       claude,
-		chats:        map[string]chatAdapter{"hermes": hermes, "claude": claude, "opencode": newOpenCodeChats()},
+		stupid:       stupid,
+		chats:        map[string]chatAdapter{"hermes": hermes, "claude": claude, "opencode": newOpenCodeChats(), "stupid": stupid},
 		password:     password,
 		sessionToken: hex.EncodeToString(mac.Sum(nil)),
 		passkeys:     newPasskeyStore(),
 		streams:      map[chan []byte]bool{},
 		remoteURLs:   map[string]remoteURLLookup{},
 	}
+	// Its working chats are in the state.
+	stupid.onSessions = func() { go s.refresh() }
+	return s
 }
 
 // start listens on all interfaces, so the tailnet can reach it, but drops every peer that is not loopback or a
@@ -722,6 +728,9 @@ func (s *server) loadState() []byte {
 	}
 	if s.hermes.available() {
 		agents = append(agents, "hermes")
+	}
+	if s.stupid.available() {
+		agents = append(agents, "stupid")
 	}
 	host["agents"] = agents
 	if macs := localWakeMACs(); len(macs) > 0 {

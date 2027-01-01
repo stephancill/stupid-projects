@@ -44,7 +44,7 @@ func TestHistoryPages(t *testing.T) {
 		seen := map[string]bool{}
 		cursor, last := "", int64(1<<62)
 		for pages := 0; ; pages++ {
-			page, next, err := history(path, cursor, 3, nil)
+			page, next, err := history(path, cursor, 3, nil, nil)
 			if err != nil || pages > 5 {
 				t.Fatalf("path %q: error %v after %d pages", path, err, pages)
 			}
@@ -63,7 +63,7 @@ func TestHistoryPages(t *testing.T) {
 			t.Errorf("path %q: %d sessions, want %d", path, len(seen), want)
 		}
 	}
-	if _, _, err := history("", "../x", 3, nil); err == nil {
+	if _, _, err := history("", "../x", 3, nil, nil); err == nil {
 		t.Error("an invalid cursor was accepted")
 	}
 }
@@ -100,7 +100,7 @@ func TestHistoryOrdersByLastMessage(t *testing.T) {
 		`{"type":"system","subtype":"away_summary","timestamp":"`+time.Now().UTC().Format(time.RFC3339Nano)+`"}`,
 		`{"type":"last-prompt","lastPrompt":"first prompt"}`)
 	writeTranscript(t, home, "/code/app", sessionID(2), 30*time.Minute)
-	page, _, err := history("", "", 10, nil)
+	page, _, err := history("", "", 10, nil, nil)
 	if err != nil || len(page) != 2 {
 		t.Fatalf("got %+v, %v", page, err)
 	}
@@ -119,7 +119,7 @@ func TestHistoryPassesOverProjectName(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	writeTranscript(t, home, "/code/app", sessionID(1), 0, `{"type":"custom-title","customTitle":"app"}`, `{"type":"ai-title","aiTitle":"generated"}`)
 	writeTranscript(t, home, "/code/app", sessionID(2), time.Minute, `{"type":"custom-title","customTitle":"chosen"}`, `{"type":"ai-title","aiTitle":"generated"}`)
-	page, _, err := history("", "", 10, nil)
+	page, _, err := history("", "", 10, nil, nil)
 	if err != nil || len(page) != 2 {
 		t.Fatalf("got %+v, %v", page, err)
 	}
@@ -148,7 +148,7 @@ func TestHistoryUsesMadeTitles(t *testing.T) {
 	if titles := claudeTitles(); len(titles) != 1 {
 		t.Errorf("titled %v", titles)
 	}
-	page, _, err := history("", "", 10, nil)
+	page, _, err := history("", "", 10, nil, nil)
 	if err != nil || len(page) != 3 {
 		t.Fatalf("got %+v, %v", page, err)
 	}
