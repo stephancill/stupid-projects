@@ -24,6 +24,9 @@ type chatModel struct {
 	Detail string `json:"detail,omitempty"`
 	// Group is the provider, for agents that offer several.
 	Group string `json:"group,omitempty"`
+	// Reasoning and Images say whether it thinks and takes images, for agents that tell (stupid agent).
+	Reasoning *bool `json:"reasoning,omitempty"`
+	Images    *bool `json:"images,omitempty"`
 }
 
 type chatModels struct {

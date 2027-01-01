@@ -37,7 +37,7 @@ func fakeStupidAgent() {
 			text, _ := json.Marshal(string(request.Params))
 			reply(`{"id":"B","entry":{"id":"q","order":0,"kind":"user","text":` + string(text) + `,"at":1}}`)
 		case "models":
-			reply(`{"models":[{"id":"openRouter/openai/gpt-5-mini","name":"openai/gpt-5-mini","group":"OpenRouter"}],"current":"openRouter/openai/gpt-5-mini"}`)
+			reply(`{"models":[{"id":"openRouter/openai/gpt-5-mini","name":"gpt-5-mini","detail":"openai/gpt-5-mini","group":"OpenRouter","reasoning":true,"images":false}],"current":"openRouter/openai/gpt-5-mini"}`)
 		case "delete":
 			fmt.Printf(`{"id":%d,"error":"This chat is working. Stop it first."}`+"\n", request.ID)
 		default:
@@ -105,6 +105,10 @@ func TestStupidAgentChats(t *testing.T) {
 	models, err := chats.models("")
 	if err != nil || len(models.Models) != 1 || models.Current != "openRouter/openai/gpt-5-mini" || models.Models[0].Group != "OpenRouter" {
 		t.Fatalf("models = %+v, %v", models, err)
+	}
+	// What a model supports is passed on, including that it doesn't take images.
+	if encoded, _ := json.Marshal(models.Models[0]); !strings.Contains(string(encoded), `"reasoning":true,"images":false`) {
+		t.Fatalf("model = %s", encoded)
 	}
 	var failed *requestError
 	if err := chats.delete("A"); !errors.As(err, &failed) || failed.status != http.StatusConflict {
